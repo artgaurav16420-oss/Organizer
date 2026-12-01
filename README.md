@@ -117,7 +117,7 @@ named). A nested `sub/Output/` **is** scanned.
 | `0` | Normal outcome — orphans, `CHK` files and missing BOM references are reported but still exit 0. |
 | `1` | Refused before writing: input folder missing/not a directory, no PDFs found, output folder could not be created, or another run holds the lock. Any *unexpected* crash also exits 1, and that one can happen **after** copies were written — so treat 1 as "check the tree" rather than "nothing happened". |
 | `2` | Ended non-successfully after starting: an over-cap placement refusal (see *Known limits*; report + workbook **are** written), a `--repair` run that left folders needing manual review (report + workbook **are** written), the run lock being lost mid-run (report + workbook are **not** written — the tree may hold partial writes), **or** an argument error (argparse rejects the flags before any run: no report, no workbook). |
-| `130` | Interrupted with Ctrl-C. The run lock is released on the way out; files already copied stay in the tree. |
+| `130` | Interrupted with Ctrl-C. The run lock is normally released on the way out (an interrupt landing between phases can leave it, and it is stolen after the 2 h stale window); files already copied stay in the tree. |
 
 Scripts should treat `2` as "inspect the log and the output folder" rather than a
 crash. For the three run outcomes, whether the artifacts exist tells the cases apart

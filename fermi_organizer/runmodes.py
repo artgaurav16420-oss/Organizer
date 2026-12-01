@@ -1233,13 +1233,13 @@ def _move_children_under_superseding(swapped, organized, org_boms, org_stems,
                     # every claimant keeps its own copy.
                     claimed.add(c)
                     plan_copies = sum(1 for _ in child_folder.rglob("*.pdf"))
-                    # Same bound as _copy_org_child_tree, and placed before the
-                    # dry-run branch like that copy's guard: the staging
-                    # sibling is longer than the final name, so both are
-                    # measured first. Without this a subtree past MAX_PATH
-                    # fails inside copytree and is reported only as a generic
-                    # "copy failed", while the dry run would still promise the
-                    # copy.
+                    # The staging sibling is longer than the final name, so
+                    # both are measured first. Without this a subtree past
+                    # MAX_PATH fails inside copytree and is reported only as a
+                    # generic "copy failed", while the dry run would still
+                    # promise the copy - hence the guard sits above the
+                    # dry-run split. _copy_org_child_tree applies the same
+                    # bound to a source it has already resolved.
                     longest = longest_dest_path(target_path, child_folder)
                     staging_name = (f"{target_path.name}"
                                     f".copy_tmp.{os.getpid()}")

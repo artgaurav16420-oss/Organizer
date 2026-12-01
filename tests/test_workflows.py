@@ -107,7 +107,11 @@ def test_coverage_ratchet_flag_is_pinned():
     # to leave the whole suite green; the only coverage gate could vanish
     # silently.
     text = _text("pytest.yml")
-    line = next((ln for ln in text.splitlines() if "--cov-fail-under=" in ln), "")
+    # The ratchet must sit on the pytest invocation itself: a comment that
+    # merely mentions the flag must not keep the gate green.
+    line = next((ln for ln in text.splitlines()
+                 if "--cov-fail-under=" in ln and "pytest" in ln
+                 and not ln.lstrip().startswith("#")), "")
     assert line, "pytest.yml lost its coverage ratchet (--cov-fail-under)"
     assert "--cov-fail-under=87" in line, (
         "the coverage floor moved; raise it deliberately with the measured "

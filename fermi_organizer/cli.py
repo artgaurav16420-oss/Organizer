@@ -334,6 +334,29 @@ def _escape_char(match):
     return "\\u%04x" % ord(ch) if ord(ch) > 0xff else "\\x%02x" % ord(ch)
 
 
+def _open_exclusive(path):
+    """Create `path` for writing without ever writing through what is there.
+
+    O_CREAT|O_EXCL refuses a link planted at the predictable PID-named
+    sibling, so its target is never truncated. The mode keeps the artifact a
+    plain data file on POSIX (os.open's default 0o777 would add the execute
+    bit). A sibling left by a hard-killed run would otherwise turn every
+    later run that reuses that PID into a silent "report not saved" warning,
+    so an existing name is unlinked (unlink never follows a link) and the
+    create retried once; the retry still uses O_EXCL, so a link planted
+    between the two calls fails the write rather than being followed.
+    """
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    try:
+        return os.open(path, flags, 0o666)
+    except FileExistsError:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return os.open(path, flags, 0o666)
+
+
 def _write_report(report_path, log_lines):
     """Write the .txt report as UTF-8, escaping undecodable filename bytes.
 
@@ -347,15 +370,21 @@ def _write_report(report_path, log_lines):
     The text goes to a PID-named sibling first and is renamed into place:
     `write_text` on the final name follows a pre-planted symlink or hardlink in
     a shared output folder and truncates whatever it points at. The sibling is
-    opened O_CREAT|O_EXCL, so a second link planted at the temporary name is
-    refused (FileExistsError) rather than followed, and the short suffix keeps
-    the transient name inside the OS path limit.
+    created by `_open_exclusive`, and the write goes through the returned
+    handle (not re-opened by name); the short suffix keeps the transient name
+    inside the OS path limit. A failure after the create removes the sibling,
+    and `os.fdopen` failing closes the descriptor before that cleanup.
     """
     tmp = report_path.with_name(f"{report_path.name}.~{os.getpid()}")
-    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    fd = _open_exclusive(tmp)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8",
-                       errors="backslashreplace") as f:
+        try:
+            f = os.fdopen(fd, "w", encoding="utf-8",
+                          errors="backslashreplace")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
             f.write("\n".join(log_lines) + "\n")
         os.replace(tmp, report_path)
     except BaseException:
@@ -440,9 +469,10 @@ def _run_main(argv=None):
         # The lock spans the shared-file post-work too - but re-verify it first:
         # a steal during the run leaves the report/workbook writes to the other
         # run. Discard post-work (never clobber) and exit 2 like a mid-run loss.
-        # Checking inside this try keeps the release below in charge for the
-        # whole post-dispatch span: an interrupt between the dispatch return and
-        # here must not leave a fresh lock for the 2h stale steal.
+        # Checking inside this try keeps the release below in charge of the
+        # whole post-dispatch span it starts. An interrupt landing between the
+        # dispatch return and this try still exits 130 with the lock in place;
+        # the 2 h stale steal clears that leftover.
         if run_lock_lost(held):
             log("  ERROR: run lock lost during the run (stolen while paused?) - "
                 "discarding report/workbook writes to avoid clobbering the other run")

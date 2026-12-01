@@ -373,12 +373,23 @@ class _OcrContext:
         subprocess-bounded, but this call is not, so a published
         image-triggered advisory below the floor is a real in-process risk.
         An unparsed version keeps the old behaviour (attempt the call): the
-        startup warning already reports it as unknown.
+        startup warning already reports it as unknown. A pre-release of the
+        floor ("5.5.5-rc1", "5.5.5beta") carries the floor's number without
+        necessarily carrying its fixes, so it is treated as below the floor.
+        A numeric-only suffix (a dated build such as "5.5.5.20231201") is a
+        release build and passes.
         """
         parts = re.findall(r"\d+", self.version or "")[:3]
         if len(parts) < 3:
             return True
-        return tuple(int(x) for x in parts) >= OCR_SECURITY_FLOOR
+        parsed = tuple(int(x) for x in parts)
+        if parsed > OCR_SECURITY_FLOOR:
+            return True
+        if parsed < OCR_SECURITY_FLOOR:
+            return False
+        match = re.search(r"\d+(?:\.\d+){2}", self.version or "")
+        suffix = (self.version or "")[match.end():] if match else ""
+        return not re.search(r"[A-Za-z]", suffix)
 
     def words_cached(self, page, issues=None, page_label=""):
         """OCR words for a page, memoized per (document, page) in this run.
@@ -2531,9 +2542,11 @@ def run_parallel(task, paths, jobs=0, ocr_enabled=True, progress=None):
 
     `progress(done, total)`, when given, is called after each completed task
     in both branches so a long batch can report liveness instead of a frozen
-    terminal.
+    terminal. `paths` may be any iterable: it is materialised once here, since
+    the callback needs a total.
     """
     jobs = resolve_jobs(jobs)
+    paths = list(paths)
     # Probe once per run context (a failed probe sets reason) and never reset
     # here: the parent context carries the events/memos earlier phases recorded.
     # Serial would otherwise record every sparse page as scanned and skip it,
@@ -2548,7 +2561,7 @@ def run_parallel(task, paths, jobs=0, ocr_enabled=True, progress=None):
             if progress is not None:
                 progress(len(results), len(paths))
         return results
-    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures import as_completed, ProcessPoolExecutor
     # Explicit spawn context: fork is unsafe in a multi-threaded parent, and
     # pinning spawn keeps the start method identical across the 3.11/3.12
     # Ubuntu legs and the Windows leg (the platform default differs). Worker
@@ -2560,11 +2573,19 @@ def run_parallel(task, paths, jobs=0, ocr_enabled=True, progress=None):
         # Merge and trim as each result arrives. list(ex.map(...)) would hold
         # every worker's OCR delta alongside its payload until the whole batch
         # finished, which is the peak on a large scanned run; consumed this
-        # way each delta is dropped as soon as it is folded in.
-        results = []
-        for r in ex.map(task, paths):
+        # way each delta is dropped as soon as it is folded in. Retrieving map
+        # results in input order blocked the callback behind a slow early PDF,
+        # so a long scan looked frozen while later PDFs had already finished;
+        # as_completed reports in completion order and the slot list restores
+        # the input order the return contract promises.
+        slots = {ex.submit(task, p): i for i, p in enumerate(paths)}
+        results = [None] * len(paths)
+        done = 0
+        for fut in as_completed(slots):
+            r = fut.result()
             OCR.merge_events(r[-1])
-            results.append(r[:-1])
+            results[slots[fut]] = r[:-1]
+            done += 1
             if progress is not None:
-                progress(len(results), len(paths))
+                progress(done, len(paths))
     return results

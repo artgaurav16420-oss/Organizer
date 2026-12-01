@@ -18,19 +18,24 @@ All notable changes to the Fermi PDF organizer are recorded here.
   `get_textpage_ocr` call (crafted page images reach libtesseract inside the
   organizer process) now returns no OCR words and logs the reason when the
   detected build is older than 5.5.5. `OCR_SECURITY_FLOOR` in `config.py`
-  is the single source; an unparsable version still allows the call.
+  is the single source; an unparsable version still allows the call. A
+  pre-release of the floor (`5.5.5-rc1`) is treated as below it, while a
+  dated numeric build (`5.5.5.20231201`) passes.
 - **Report and workbook writes are atomic.** `_write_report` and the
   workbook save open a short PID-named sibling with `O_CREAT|O_EXCL` and
   `os.replace` it into place, so a symlink or hardlink pre-planted at the
-  final name is replaced and one planted at the temporary name makes the
-  write fail, never truncate and rewrite the link target.
+  final name is replaced and one planted at the temporary name is unlinked
+  (never followed). A stale sibling left by a hard-killed run is replaced
+  instead of failing the write, the file lands 0o666 like `write_text` did,
+  and a failed `fdopen` closes the descriptor.
 - **Extraction parses page 1 once.** A per-document text memo serves the
   seven call sites that each asked MuPDF for page 1, and the parts-header
   probe streams pages instead of holding every page's text at once.
   `_words_by_row` clusters with bisect instead of a linear scan.
 - **The long scan phase reports progress.** Every tenth of the batch (only
   from 200 PDFs up) logs `scanned N/M PDFs in Xs`, keeping the dry-run log
-  for small folders byte-identical.
+  for small folders byte-identical. Pool results are consumed as they
+  complete, so a slow early PDF no longer blocks the progress tick.
 - **Dry-run summaries no longer say "copies written".** The summary line is
   `PDF copies planned:` under `--dry-run` and `PDF copies written:`
   otherwise.

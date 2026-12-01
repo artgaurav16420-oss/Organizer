@@ -541,6 +541,45 @@ def test_cli_main_run_lock_lost(monkeypatch, tmp_path):
     assert exc.value.code == 2
 
 
+def test_cli_main_lock_lost_keeps_the_stealers_lock(monkeypatch, tmp_path):
+    # After abandon_run_lock the CLI must pass None to release_run_lock in the
+    # finally block: with the heartbeat entry gone, release takes its
+    # token-less branch and unlinks unconditionally, deleting the new
+    # holder's live lock.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    lock = out / ".fermi_organizer.lock"
+    lock.write_text("stealer", encoding="utf-8")
+    ctx = _minimal_ctx()
+    monkeypatch.setattr(cli_module, "run_full", lambda *a, **k: (ctx, lock))
+    monkeypatch.setattr(cli_module, "run_lock_lost", lambda held: True)
+    monkeypatch.setattr(sys, "argv",
+                        ["organize_fermi_pdfs.py", str(in_dir),
+                         "--output", str(out), "--no-ocr"])
+    with pytest.raises(SystemExit) as exc:
+        cli_module.main()
+    assert exc.value.code == 2
+    assert lock.read_text(encoding="utf-8") == "stealer", (
+        "the stolen lock belongs to the new holder and must survive")
+
+
+def test_unresolvable_tilde_exits_1_without_a_traceback(monkeypatch, capsys):
+    # Path.expanduser raises RuntimeError on POSIX when the home of a
+    # `~user` spelling cannot be resolved; that is a bad path like any other.
+    def boom(self):
+        raise RuntimeError("Could not determine home directory")
+
+    monkeypatch.setattr(Path, "expanduser", boom)
+    monkeypatch.setattr(sys, "argv",
+                        ["organize_fermi_pdfs.py", "~nosuchuser"])
+    with pytest.raises(SystemExit) as exc:
+        cli_module.main()
+    assert exc.value.code == 1
+    assert "ERROR: cannot resolve" in capsys.readouterr().err
+
+
 def test_cli_main_ocr_events_reported(monkeypatch, tmp_path, capsys):
     in_dir = tmp_path / "in"
     in_dir.mkdir()
@@ -688,9 +727,10 @@ def test_write_report_does_not_follow_a_preplanted_link(tmp_path):
     assert report.stat().st_nlink == 1
 
 
-def test_write_report_refuses_a_preplanted_tmp_link(tmp_path):
-    # O_EXCL on the sibling: a link planted at the temporary name cannot be
-    # followed either, so the write fails instead of truncating its target.
+def test_write_report_replaces_a_preplanted_tmp_link(tmp_path):
+    # A link planted at the temporary name is unlinked (the link itself,
+    # never its target, since unlink does not follow) and the report is then
+    # created fresh there, so the write neither follows nor fails on it.
     victim = tmp_path / "victim.txt"
     victim.write_text("keep me\n", encoding="utf-8")
     report = tmp_path / "organize_fermi_pdfs_report.txt"
@@ -700,11 +740,53 @@ def test_write_report_refuses_a_preplanted_tmp_link(tmp_path):
     except OSError:
         pytest.skip("hardlinks unavailable on this filesystem")
 
-    with pytest.raises(OSError):
-        cli_module._write_report(report, ["ok line"])
+    cli_module._write_report(report, ["ok line"])
 
     assert victim.read_text(encoding="utf-8") == "keep me\n"
-    assert not report.exists()
+    assert report.read_text(encoding="utf-8") == "ok line\n"
+    assert report.stat().st_nlink == 1
+
+
+def test_write_report_replaces_a_stale_sibling(tmp_path):
+    # A hard-killed run leaves the PID-named sibling behind. A later run that
+    # reuses the PID must still write its report, not degrade to a silent
+    # "report not saved" warning.
+    report = tmp_path / "organize_fermi_pdfs_report.txt"
+    tmp = report.with_name(f"{report.name}.~{os.getpid()}")
+    tmp.write_text("partial\n", encoding="utf-8")
+
+    cli_module._write_report(report, ["ok line"])
+
+    assert report.read_text(encoding="utf-8") == "ok line\n"
+    assert not tmp.exists()
+
+
+def test_write_report_is_not_executable(tmp_path):
+    # os.open defaults to 0o777; a data file opened through it must still land
+    # 0o666 & ~umask like write_text did, not gain the execute bit.
+    if os.name == "nt":
+        pytest.skip("POSIX permission bits")
+    report = tmp_path / "organize_fermi_pdfs_report.txt"
+    cli_module._write_report(report, ["ok line"])
+    assert report.stat().st_mode & 0o111 == 0
+
+
+def test_write_report_closes_the_fd_when_fdopen_fails(tmp_path, monkeypatch):
+    # fdopen failing must close the descriptor and remove the created
+    # sibling, not leak both.
+    report = tmp_path / "organize_fermi_pdfs_report.txt"
+    captured = []
+
+    def boom(fd, *a, **k):
+        captured.append(fd)
+        raise OSError("fdopen failed")
+
+    monkeypatch.setattr(cli_module.os, "fdopen", boom)
+    with pytest.raises(OSError):
+        cli_module._write_report(report, ["ok line"])
+    assert not [p for p in tmp_path.iterdir() if ".~" in p.name]
+    with pytest.raises(OSError):
+        os.fstat(captured[0])  # closed: an open fd would still stat
 
 
 def test_usage_text_names_the_launcher_not_the_module():

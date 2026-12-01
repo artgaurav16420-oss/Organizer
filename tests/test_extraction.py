@@ -1860,6 +1860,31 @@ def test_inprocess_ocr_refused_below_the_security_floor(monkeypatch, tmp_path,
     doc.close()
 
 
+def test_inprocess_ocr_refused_for_a_prerelease_of_the_floor(monkeypatch, tmp_path,
+                                                             make_pdf):
+    # "5.5.5-rc1" reduces to the floor's number but may predate its fixes;
+    # the pre-release must not be treated as the release.
+    pdf = make_pdf(tmp_path / "F10126106.pdf", ["x"])
+    doc = pymupdf.open(pdf)
+    page = doc[0]
+    calls = []
+    monkeypatch.setattr(extraction.OCR, "version", "5.5.5-rc1")
+    monkeypatch.setattr(extraction.pymupdf.Page, "get_textpage_ocr",
+                        lambda self, **kw: calls.append(1) or object())
+    issues = []
+    assert extraction.OCR.words_cached(page, issues, "page 1") == []
+    assert calls == [], "a pre-release of the security floor ran in-process OCR"
+    assert any("in-process OCR skipped" in m for m in issues)
+    doc.close()
+
+
+def test_inprocess_ocr_allows_a_dated_release_build(monkeypatch):
+    # Tesseract tags dated builds with a numeric fourth component; that is a
+    # release, not a pre-release of the floor.
+    monkeypatch.setattr(extraction.OCR, "version", "5.5.5.20231201")
+    assert extraction.OCR.inprocess_ocr_allowed() is True
+
+
 def test_inprocess_ocr_runs_at_the_security_floor(monkeypatch, tmp_path,
                                                   make_pdf):
     pdf = make_pdf(tmp_path / "F10126106.pdf", ["x"])

@@ -702,22 +702,51 @@ def build_workbook(path, ctx: WorkbookContext, log=None, live=None):
     return path
 
 
+def _open_exclusive(path):
+    """Create `path` for writing without ever writing through what is there.
+
+    O_CREAT|O_EXCL refuses a link planted at the predictable PID-named
+    sibling, so its target is never truncated. The mode keeps the artifact a
+    plain data file on POSIX (os.open's default 0o777 would add the execute
+    bit). A sibling left by a hard-killed run would otherwise turn every
+    later run that reuses that PID into a silent "not updated" warning, so an
+    existing name is unlinked (unlink never follows a link) and the create
+    retried once; the retry still uses O_EXCL, so a link planted between the
+    two calls fails the write rather than being followed.
+    """
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    try:
+        return os.open(path, flags, 0o666)
+    except FileExistsError:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return os.open(path, flags, 0o666)
+
+
 def _save_atomic(wb, path):
-    """Write the workbook to a sibling opened O_EXCL, then rename it into place.
+    """Write the workbook through an O_EXCL sibling, then rename it into place.
 
     `wb.save(path)` opens the fixed artifact name in place and follows whatever
     already sits there, so a symlink or hardlink pre-planted in a shared output
     folder is truncated and rewritten with this run's bytes. Every tree
     mutation in fsops refuses a linked target for the same reason; os.replace
     swaps the directory entry instead of writing through the link. The sibling
-    itself is opened O_CREAT|O_EXCL, so a second link planted at the temporary
-    name is refused (FileExistsError) rather than followed, and the short
-    suffix keeps the transient name inside the OS path limit.
+    is created by `_open_exclusive` and written through the returned handle,
+    and the short suffix keeps the transient name inside the OS path limit. A
+    failure after the create removes the sibling, and `os.fdopen` failing
+    closes the descriptor before that cleanup.
     """
     tmp = path.with_name(f"{path.name}.~{os.getpid()}")
-    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    fd = _open_exclusive(tmp)
     try:
-        with os.fdopen(fd, "wb") as f:
+        try:
+            f = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
             wb.save(f)
         os.replace(tmp, path)
     except BaseException:

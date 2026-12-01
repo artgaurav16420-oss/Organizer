@@ -45,6 +45,12 @@ def test_run_full_jobs2_matches_jobs1(tmp_path, make_pdf):
     assert ctx1 == ctx2
 
 
+def _done_future(cf, value):
+    f = cf.Future()
+    f.set_result(value)
+    return f
+
+
 def test_run_parallel_uses_spawn_context(monkeypatch):
     import concurrent.futures as cf
 
@@ -60,8 +66,8 @@ def test_run_parallel_uses_spawn_context(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-        def map(self, task, paths):
-            return [task(p) for p in paths]
+        def submit(self, task, path):
+            return _done_future(cf, task(path))
 
     monkeypatch.setattr(cf, "ProcessPoolExecutor", FakeExecutor)
     out = extraction.run_parallel(lambda p: (p.upper(), None), ["a", "b"], jobs=2)
@@ -70,9 +76,9 @@ def test_run_parallel_uses_spawn_context(monkeypatch):
 
 
 def test_run_parallel_merges_deltas_as_each_result_arrives(monkeypatch):
-    # Consuming map() lazily is the point: a batch that fails midway keeps the
-    # OCR events of the PDFs it did finish. list(ex.map(...)) merged nothing
-    # before the batch raised.
+    # Consuming results as they complete is the point: a batch that fails
+    # midway keeps the OCR events of the PDFs it did finish. list(ex.map(...))
+    # merged nothing before the batch raised.
     import concurrent.futures as cf
 
     delta = {"F10126106.pdf": {"pages": [0], "used_on": [], "name": None,
@@ -88,16 +94,61 @@ def test_run_parallel_merges_deltas_as_each_result_arrives(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-        def map(self, task, paths):
-            def results():
-                yield task(paths[0])
-                raise RuntimeError("worker died")
-            return results()
+        def submit(self, task, path):
+            f = cf.Future()
+            if path == "a":
+                f.set_result(task(path))
+            else:
+                f.set_exception(RuntimeError("worker died"))
+            return f
 
     monkeypatch.setattr(cf, "ProcessPoolExecutor", FailingExecutor)
+    # Deterministic completion order (submit order): a's delta merges first.
+    monkeypatch.setattr(cf, "as_completed", lambda futures: iter(futures))
     with pytest.raises(RuntimeError):
         extraction.run_parallel(lambda p: (p, delta), ["a", "b"], jobs=2)
     assert extraction.OCR.events["F10126106.pdf"]["pages"] == {0}
+
+
+def test_run_parallel_reports_progress_in_completion_order(monkeypatch):
+    # Progress must tick as each worker finishes, not in input order: a slow
+    # first PDF used to block every callback while later PDFs were already
+    # done. Results still come back in input order.
+    import concurrent.futures as cf
+
+    made = {}
+    ticks = []
+
+    class FakeFuture:
+        def __init__(self, value):
+            self._value = value
+
+        def result(self):
+            return self._value
+
+    class FakeExecutor:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def submit(self, task, path):
+            made[path] = FakeFuture(task(path))
+            return made[path]
+
+    monkeypatch.setattr(cf, "ProcessPoolExecutor", FakeExecutor)
+    monkeypatch.setattr(cf, "as_completed",
+                        lambda futures: iter([made["b"], made["a"],
+                                              made["c"]]))
+    out = extraction.run_parallel(
+        lambda p: (p, None), iter(["a", "b", "c"]), jobs=2,
+        progress=lambda done, total: ticks.append((done, total)))
+    assert out == [("a",), ("b",), ("c",)], "input order must be restored"
+    assert ticks == [(1, 3), (2, 3), (3, 3)]
 
 
 def test_ocr_event_delta_merge_roundtrip():

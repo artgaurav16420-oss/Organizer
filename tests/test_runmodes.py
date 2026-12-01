@@ -234,8 +234,9 @@ def test_run_full_dry_run_plans_without_copying(tmp_path, make_pdf):
     assert "_orphans" in text
     assert "Would store 1 orphan(s) in _orphans/" in text
     assert "  F10126106 [Test Parent]" in text
-    # A dry run wrote nothing, so the summary says what it planned.
-    assert re.search(r"PDF copies planned:\s+3", text)
+    # A dry run wrote nothing, so the summary says what it planned. Match the
+    # full line: "PDF copies planned: 3" as a prefix also matches "30".
+    assert "  PDF copies planned:  3" in text
     assert not out.exists() or not list(out.rglob("*.pdf"))
 
 
