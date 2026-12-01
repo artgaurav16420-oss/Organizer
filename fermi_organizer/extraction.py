@@ -2293,6 +2293,12 @@ def title_task(pdf_path):
     return ("ok", used, name, delta)
 
 
+# Engine version folded into the organized-extraction cache fingerprint
+# (runmodes): a PyMuPDF upgrade can change text geometry and therefore the
+# BOM/NAME output a cache entry would replay.
+PDF_ENGINE_VERSION = pymupdf.__version__
+
+
 def org_task(pdf_path):
     """Thin adapter over survey_task (identical return shape)."""
     return survey_task(pdf_path)
