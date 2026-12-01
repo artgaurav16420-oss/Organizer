@@ -48,6 +48,57 @@ def test_cli_main_dry_run_writes_report_and_xlsx(monkeypatch, tmp_path, make_pdf
     assert not list(out.rglob("*.pdf"))
 
 
+def test_first_dry_run_locks_the_workbook_write(monkeypatch, tmp_path, make_pdf):
+    # A dry-run into a fresh --output used to run unlocked, then create the
+    # folder in the post-work and read-modify-write the shared workbook +
+    # history sidecar. A concurrent run must now be refused while those
+    # writes happen, i.e. the lock spans the post-work.
+    import json
+
+    import fermi_report_xlsx as fx
+
+    from fermi_organizer.fsops import (
+        RUN_LOCK_NAME,
+        RunLockedError,
+        acquire_run_lock,
+        release_run_lock,
+    )
+
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    make_pdf(in_dir / "F10126106.pdf", ["NAME", "Part"])
+    out = tmp_path / "fresh"
+    seen = []
+    real_refresh = fx.refresh_from_run
+
+    def refresh_under_lock(*a, **k):
+        try:
+            lock = acquire_run_lock(out, True, lambda m: None)
+        except RunLockedError:
+            seen.append("locked")
+        else:
+            seen.append("unlocked")
+            release_run_lock(lock)
+        return real_refresh(*a, **k)
+
+    monkeypatch.setattr(fx, "refresh_from_run", refresh_under_lock)
+    monkeypatch.setattr(sys, "argv",
+                        ["organize_fermi_pdfs.py", str(in_dir),
+                         "--output", str(out), "--dry-run", "--no-ocr",
+                         "--jobs", "1"])
+    assert cli_module.main() is None
+
+    assert seen == ["locked"]
+    assert out.is_dir()
+    assert len(list(out.glob("organize_fermi_report.xlsx"))) == 1
+    sidecar = out / "organize_fermi_report.xlsx.history.json"
+    rows = json.loads(sidecar.read_text(encoding="utf-8"))["runs"]
+    assert len(rows) == 1
+    assert rows[0][7] == ""  # no .txt to link for a first dry-run
+    assert not list(out.glob("organize_fermi_pdfs_report_*.txt"))
+    assert not (out / RUN_LOCK_NAME).exists()
+
+
 def test_cli_main_repair_writes_report_and_exits_clean(monkeypatch, tmp_path, make_pdf):
     from fermi_organizer.runmodes import run_full
     src = tmp_path / "src"
@@ -143,6 +194,44 @@ def test_refresh_workbook_passes_skipped_roots(tmp_path):
             break
 
     assert row_count == 2
+
+
+def test_refresh_workbook_walks_the_output_tree_once(tmp_path, monkeypatch,
+                                                    make_pdf):
+    # The NAME fallback and the Files/Dashboard scan read the same unchanged
+    # tree. One enumeration must serve both; two back-to-back walks were a
+    # full O(tree) pass per run.
+    pytest.importorskip("openpyxl")
+    out = tmp_path / "out"
+    for stem, name in (("F10126106", "Parent"), ("F10126107", "Child")):
+        folder = out / f"{stem} {name}"
+        folder.mkdir(parents=True)
+        make_pdf(folder / f"{stem}.pdf", ["NAME", name])
+
+    real_walk = os.walk
+    walked = []
+
+    def recording_walk(top, *a, **k):
+        walked.append(os.fspath(top))
+        return real_walk(top, *a, **k)
+
+    monkeypatch.setattr(os, "walk", recording_walk)
+    logged = []
+    cli_module._refresh_workbook(_minimal_ctx(), out, None,
+                                 "2026-12-01T10:00:00", False, True,
+                                 logged.append)
+
+    assert [w for w in walked if w == str(out)] == [str(out)]
+
+    # The single walk is not bought by skipping the workbook: its Files sheet
+    # still lists both stems.
+    from openpyxl import load_workbook
+    xlsx = out / "organize_fermi_report.xlsx"
+    assert xlsx.is_file()
+    files = load_workbook(xlsx)["Files"]
+    stems = [v for v in (files.cell(row=r, column=1).value
+                         for r in range(2, files.max_row + 1)) if v]
+    assert stems == ["F10126106", "F10126107"]
 
 
 def test_refresh_workbook_logs_exception_type_and_traceback(tmp_path,

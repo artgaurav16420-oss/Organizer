@@ -102,19 +102,17 @@ def is_system_dir(name):
     return name.startswith("_")
 
 
-def scan_output_tree(output):
-    """Live scan of the output folder, categorized by the system-dir convention.
+def walk_output_tree(output):
+    """One pruned walk of the output folder: the PDF lists plus every live subdirectory.
 
-    Returns {'tree': [pdf paths in the organized tree],
-             'sup': [pdf paths under _superseded*],
-             'orph': [pdf paths under _orphans*]}.
-    Any other '_' prefixed top-level name is excluded from all three lists.
-    A PDF directly in the output root is in no list: place_files writes into
-    stem folders only, so an in-place run (output IS the input folder) leaves
-    input originals there and anywhere else it is a stray file.
+    `scan_output_tree` is this walk without 'dirs'. The workbook needs both
+    at once - the Files sheet reads the PDF lists, report_glue.names_from_tree
+    reads the folder names - and taking them as two walks enumerated the
+    same unchanged tree twice (measured: ~1.5 s per 3,000 directories, each
+    walk resolving every directory twice for the link check).
     """
     output = Path(output)
-    tree, sup, orph = [], [], []
+    tree, sup, orph, dirs = [], [], [], []
     if output.is_dir():
         out_root = output
         for dirpath, dirnames, filenames in os.walk(out_root):
@@ -123,6 +121,7 @@ def scan_output_tree(output):
             # it as tree members (repair mode moves and deletes from this list).
             dirnames[:] = [d for d in dirnames
                            if not is_dir_link(Path(dirpath) / d)]
+            dirs.extend(Path(dirpath) / d for d in dirnames)
             for name in filenames:
                 if not name.lower().endswith(".pdf"):
                     continue
@@ -141,4 +140,19 @@ def scan_output_tree(output):
                     # _orphans/ copy, which retirement then deleted as
                     # "adopted" although nothing was adopted.
                     tree.append(p)
-    return {"tree": tree, "sup": sup, "orph": orph}
+    return {"tree": tree, "sup": sup, "orph": orph, "dirs": dirs}
+
+
+def scan_output_tree(output):
+    """Live scan of the output folder, categorized by the system-dir convention.
+
+    Returns {'tree': [pdf paths in the organized tree],
+             'sup': [pdf paths under _superseded*],
+             'orph': [pdf paths under _orphans*]}.
+    Any other '_' prefixed top-level name is excluded from all three lists.
+    A PDF directly in the output root is in no list: place_files writes into
+    stem folders only, so an in-place run (output IS the input folder) leaves
+    input originals there and anywhere else it is a stray file.
+    """
+    scan = walk_output_tree(output)
+    return {"tree": scan["tree"], "sup": scan["sup"], "orph": scan["orph"]}

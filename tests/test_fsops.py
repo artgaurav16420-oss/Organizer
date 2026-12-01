@@ -97,14 +97,23 @@ def test_run_lock_fresh_or_garbage_refused(tmp_path):
         acquire_run_lock(out, False, lambda m: None)
 
 
-def test_run_lock_missing_output_dir_skips_silently(tmp_path):
-    # No tree yet (first dry-run): nothing to protect, and dry-run must not
-    # create the folder — skip with no log lines (golden-log contract).
+def test_run_lock_creates_missing_output_dir_and_locks(tmp_path):
+    # A missing output folder is not "nothing to protect": the post-work
+    # read-modify-writes the shared workbook + history sidecar there, so the
+    # folder is created up front and the lock covers those writes. Silent
+    # (golden-log contract).
+    out = tmp_path / "fresh"
     logged = []
-    lock = acquire_run_lock(tmp_path / "nope", False, logged.append)
-    assert lock is None
+
+    lock = acquire_run_lock(out, True, logged.append)
+
+    assert lock is not None and lock.parent == out and lock.is_file()
+    with pytest.raises(RunLockedError):
+        acquire_run_lock(out, True, logged.append)
+    release_run_lock(lock)
     assert logged == []
-    assert not (tmp_path / "nope").exists()
+    assert out.is_dir()
+    assert not (out / RUN_LOCK_NAME).exists()
 
 
 def test_run_lock_heartbeat_refreshes_while_held(tmp_path, monkeypatch):
@@ -583,6 +592,14 @@ def test_scan_output_tree_categorizes_by_system_dir(tmp_path):
     assert out["sup"] == [sup_pdf]
     assert out["orph"] == [orph_pdf]
     assert hidden_pdf not in out["tree"] + out["sup"] + out["orph"]
+
+    # The categorization has one implementation: walk_output_tree. The scan is
+    # that walk without 'dirs', which the workbook reads from the same pass.
+    walk = treescan.walk_output_tree(tmp_path)
+    assert {k: walk[k] for k in ("tree", "sup", "orph")} == out
+    assert set(walk["dirs"]) == {
+        tmp_path / "F10126106 Assembly", tmp_path / "_superseded",
+        tmp_path / "_orphans", tmp_path / "_scratch"}
 
 
 def test_build_pdf_index_classification_warnings_and_order(tmp_path):

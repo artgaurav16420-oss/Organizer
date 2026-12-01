@@ -7,6 +7,7 @@ import pytest
 
 import fermi_organizer.report_glue as report_glue
 from fermi_organizer.report_glue import names_from_tree
+from fermi_organizer.treescan import walk_output_tree
 
 
 @pytest.mark.skipif(os.name != "nt", reason="NTFS junctions are Windows-only")
@@ -84,6 +85,46 @@ def test_names_from_tree_prefers_the_root_copy_over_a_stale_nested_one(tmp_path)
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "F10126106 Stale name").mkdir()
     assert names_from_tree(tmp_path) == {"F10126106": "Root name"}
+
+
+def test_names_from_tree_reuses_a_supplied_walk(tmp_path):
+    # The workbook walks the tree once and hands the subdirectory list to the
+    # fallback. The reused walk must be exact: same root-wins rule, same
+    # first-nested-candidate rule, same skips.
+    out = tmp_path / "out"
+    for rel in ("F10126106 Root name",
+                os.path.join("sub", "F10126106 Stale name"),
+                os.path.join("a", "F10126107 Beta name"),
+                os.path.join("b", "F10126107 Alpha name"),
+                os.path.join("_orphans", "F10126108 Parked name"),
+                "F10126109",
+                "ASSEMBLY Widget",
+                "F10126110 One",
+                "F10126110 Two"):
+        (out / rel).mkdir(parents=True)
+
+    expected = {"F10126106": "Root name", "F10126107": "Beta name",
+                "F10126110": "One"}
+    dirs = walk_output_tree(out)["dirs"]
+    assert names_from_tree(out, dirs=dirs) == expected
+    assert names_from_tree(out) == expected
+
+    # The shared walk keeps the junction guarantee the old per-function walk
+    # had: a linked folder is pruned from `dirs`, so its names reach neither.
+    if os.name == "nt":
+        outside = tmp_path / "outside"
+        (outside / "F10126199 Foreign name").mkdir(parents=True)
+        link = out / "F10126106 Root name" / "linked"
+        proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(link),
+                               str(outside)], capture_output=True)
+        if proc.returncode == 0:
+            try:
+                walked = walk_output_tree(out)["dirs"]
+                assert link not in walked
+                assert names_from_tree(out, dirs=walked) == expected
+                assert names_from_tree(out) == expected
+            finally:
+                os.rmdir(link)
 
 
 def test_names_from_tree_takes_the_first_nested_candidate_only(tmp_path):

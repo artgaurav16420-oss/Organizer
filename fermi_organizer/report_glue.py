@@ -5,45 +5,46 @@ run_full / run_incremental / run_repair; the human-readable .txt log is user-fac
 and never parsed. `names_from_tree` remains the one structural fallback:
 organized tree folders are named 'BASE NAME'.
 """
-import os
 import re
 from collections import defaultdict
 from pathlib import Path
 
-from .treescan import is_dir_link, is_system_dir
+from .treescan import is_system_dir, walk_output_tree
 
 
-def names_from_tree(output):
-    """Stem->NAME from the organized tree itself: root folders are 'BASE NAME'."""
+def names_from_tree(output, dirs=None):
+    """Stem->NAME from the organized tree itself: root folders are 'BASE NAME'.
+
+    `dirs` is a `treescan.walk_output_tree` subdirectory list, for a caller
+    that already walked the tree (the workbook does, so the same unchanged
+    tree is not enumerated twice). Sorted by relative path here - the order
+    the old top-down, per-level-sorted walk produced - so a root folder
+    still wins over a stale nested copy and the first nested candidate is
+    the same one.
+    """
     names = {}
     conflicts = defaultdict(set)
     o = Path(output)
-    if not o.is_dir():
-        return names
-    # Walk top-down so root folders (most authoritative) are seen first;
-    # sort each level for deterministic conflict resolution.
-    for dp, dn, _ in os.walk(o):
-        # Prune linked folders, don't just skip their own name: os.walk
-        # does not prune NTFS junctions (followlinks=False covers symlinks
-        # only), so a junction handed names from outside the tree to the
-        # workbook fallback. is_dir_link also catches symlinked dirs.
-        dn[:] = sorted(d for d in dn if not is_dir_link(Path(dp) / d))
-        for name in dn:
-            d = Path(dp) / name
-            if is_system_dir(d.name) or " " not in d.name:
-                continue
-            rel = d.relative_to(o)
-            if is_system_dir(rel.parts[0]):
-                continue
-            base, _, name_part = d.name.partition(" ")
-            if not re.match(r"^F(?:C)?\d+$", base):
-                continue
-            # Prefer the authoritative root-level name over any stale
-            # nested copy that happens to share the same base stem.
-            if len(rel.parts) != 1 and base in conflicts:
-                continue
-            if name_part:
-                conflicts[base].add(name_part)
+    if dirs is None:
+        if not o.is_dir():
+            return names
+        dirs = walk_output_tree(o)["dirs"]
+    for d in sorted((Path(d) for d in dirs),
+                    key=lambda p: p.relative_to(o).parts):
+        rel = d.relative_to(o)
+        if is_system_dir(d.name) or " " not in d.name:
+            continue
+        if is_system_dir(rel.parts[0]):
+            continue
+        base, _, name_part = d.name.partition(" ")
+        if not re.match(r"^F(?:C)?\d+$", base):
+            continue
+        # Prefer the authoritative root-level name over any stale
+        # nested copy that happens to share the same base stem.
+        if len(rel.parts) != 1 and base in conflicts:
+            continue
+        if name_part:
+            conflicts[base].add(name_part)
     for base, cands in conflicts.items():
         if len(cands) == 1:
             names[base] = next(iter(cands))

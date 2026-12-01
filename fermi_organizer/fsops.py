@@ -736,10 +736,13 @@ _heartbeats = {}
 
 
 def acquire_run_lock(output, dry_run, log):
-    """Exclusive per-output-tree lock; returns the lock path, or None when the
-    output tree does not exist yet (nothing to protect). Raises
-    RunLockedError when another run may hold the tree and
-    LockUnavailableError when the lock cannot be created at all.
+    """Exclusive per-output-tree lock; returns the lock path.
+
+    A missing output folder is created first: the lock lives inside the tree,
+    and the post-work writes the shared workbook + history sidecar there, so
+    a run must never proceed without it. Raises RunLockedError when another
+    run may hold the tree and LockUnavailableError when the folder or the
+    lock cannot be created at all.
 
     A lock older than RUN_LOCK_STALE_SECS is stolen with a warning (a crashed
     run leaks its lock; the steal message is the audit trail). Anything
@@ -764,10 +767,18 @@ def acquire_run_lock(output, dry_run, log):
     # NOTE: dry_run is intentionally not exempted — a dry-run's sweep report
     # and workbook write must not interleave with a live run's staging either.
     lock = Path(output) / RUN_LOCK_NAME
-    if not _isdir(output):
-        # No tree yet (typical for a first dry-run): nothing to protect, and
-        # dry-run must not create the folder — skip silently.
-        return None
+    try:
+        # A first dry-run into a fresh --output has no tree to lock yet, but
+        # its post-work creates the folder for the workbook and history
+        # sidecar - shared read-modify-write files two runs must not
+        # interleave. Create the folder up front (silently, like the CLI's
+        # mkdir for a real run) so the lock covers those writes from the
+        # start; a folder that cannot be created refuses the run.
+        os.makedirs(_native(output), exist_ok=True)
+    except OSError as e:
+        raise LockUnavailableError(
+            f"could not create output folder ({output}): {e} - refusing to "
+            "run unlocked (two processes against one output would interleave)") from e
     for _ in range(3):
         try:
             fd = os.open(_native(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
