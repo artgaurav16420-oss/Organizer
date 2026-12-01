@@ -175,10 +175,24 @@ def _parse_args(argv=None):
     return parser, parser.parse_args(argv)
 
 
+def _expand_user(value):
+    """Expanded, resolved Path for a CLI path argument.
+
+    A `~user` spelling whose home cannot be resolved raises RuntimeError on
+    POSIX; that is a bad path like any other, so it exits 1 with the usual
+    refusal rather than a traceback.
+    """
+    try:
+        return Path(value).expanduser().resolve()
+    except RuntimeError as e:
+        print(f"ERROR: cannot resolve {value!r}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def _resolve_folders(parser, args):
     """Validated (folder, output); exits 1 on a bad path, usage error on a
     contradictory flag combination."""
-    folder = Path(args.folder).expanduser().resolve()
+    folder = _expand_user(args.folder)
     if not folder.is_dir():
         print(f"ERROR: not a directory: {folder}", file=sys.stderr)
         sys.exit(1)
@@ -193,7 +207,7 @@ def _resolve_folders(parser, args):
             parser.error("--repair does not re-key drawings; run --rekey-titleblock with a "
                          "normal run")
 
-    output = Path(args.output).expanduser().resolve() if args.output else folder
+    output = (_expand_user(args.output) if args.output else folder)
     if not output.is_dir() and not args.dry_run:
         try:
             output.mkdir(parents=True, exist_ok=True)
@@ -332,12 +346,17 @@ def _write_report(report_path, log_lines):
 
     The text goes to a PID-named sibling first and is renamed into place:
     `write_text` on the final name follows a pre-planted symlink or hardlink in
-    a shared output folder and truncates whatever it points at.
+    a shared output folder and truncates whatever it points at. The sibling is
+    opened O_CREAT|O_EXCL, so a second link planted at the temporary name is
+    refused (FileExistsError) rather than followed, and the short suffix keeps
+    the transient name inside the OS path limit.
     """
-    tmp = report_path.with_name(f"{report_path.name}.tmp.{os.getpid()}")
+    tmp = report_path.with_name(f"{report_path.name}.~{os.getpid()}")
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     try:
-        tmp.write_text("\n".join(log_lines) + "\n", encoding="utf-8",
-                       errors="backslashreplace")
+        with os.fdopen(fd, "w", encoding="utf-8",
+                       errors="backslashreplace") as f:
+            f.write("\n".join(log_lines) + "\n")
         os.replace(tmp, report_path)
     except BaseException:
         try:
@@ -417,16 +436,20 @@ def _run_main(argv=None):
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
 
-    # The lock spans the shared-file post-work too - but re-verify it first:
-    # a steal during the run leaves the report/workbook writes to the other
-    # run. Discard post-work (never clobber) and exit 2 like a mid-run loss.
-    if run_lock_lost(held):
-        log("  ERROR: run lock lost during the run (stolen while paused?) - "
-            "discarding report/workbook writes to avoid clobbering the other run")
-        abandon_run_lock(held)
-        sys.exit(2)
-
     try:
+        # The lock spans the shared-file post-work too - but re-verify it first:
+        # a steal during the run leaves the report/workbook writes to the other
+        # run. Discard post-work (never clobber) and exit 2 like a mid-run loss.
+        # Checking inside this try keeps the release below in charge for the
+        # whole post-dispatch span: an interrupt between the dispatch return and
+        # here must not leave a fresh lock for the 2h stale steal.
+        if run_lock_lost(held):
+            log("  ERROR: run lock lost during the run (stolen while paused?) - "
+                "discarding report/workbook writes to avoid clobbering the other run")
+            abandon_run_lock(held)
+            held = None  # the file is the stealer's; release must not unlink it
+            sys.exit(2)
+
         _write_artifacts(ctx, args, output, report_path, run_time, log, log_lines,
                          had_tree)
     finally:

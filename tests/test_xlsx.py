@@ -1345,3 +1345,33 @@ def test_build_workbook_does_not_follow_a_preplanted_link(tmp_path):
     assert victim.read_bytes() == b"keep me\n"
     assert path.read_bytes()[:2] == b"PK"
     assert path.stat().st_nlink == 1
+
+
+def test_build_workbook_refuses_a_preplanted_tmp_link(tmp_path):
+    # O_EXCL on the sibling: a link planted at the temporary name cannot be
+    # followed either, so the save fails instead of truncating its target.
+    out = tmp_path / "out"
+    out.mkdir()
+    victim = tmp_path / "victim.xlsx"
+    victim.write_bytes(b"keep me\n")
+    path = tmp_path / "organize_fermi_report.xlsx"
+    tmp = path.with_name(f"{path.name}.~{os.getpid()}")
+    try:
+        os.link(victim, tmp)
+    except OSError:
+        pytest.skip("hardlinks unavailable on this filesystem")
+    ctx = {
+        "output": str(out),
+        "run_mode": "DRY-RUN",
+        "run_time": "2026-09-30T12:00:00",
+        "counters": {"scanned": 0, "roots": 0, "copies": 0,
+                     "cycles": 0, "warnings": 0},
+        "missing": [], "chk": [], "orphans": [], "roots": [], "mismatches": [],
+        "report_txt": "", "names": {},
+    }
+
+    with pytest.raises(OSError):
+        fx.build_workbook(path, ctx)
+
+    assert victim.read_bytes() == b"keep me\n"
+    assert not path.exists()

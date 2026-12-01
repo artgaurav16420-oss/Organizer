@@ -20,9 +20,10 @@ All notable changes to the Fermi PDF organizer are recorded here.
   detected build is older than 5.5.5. `OCR_SECURITY_FLOOR` in `config.py`
   is the single source; an unparsable version still allows the call.
 - **Report and workbook writes are atomic.** `_write_report` and the
-  workbook save write a PID-named sibling and `os.replace` it into place,
-  so a symlink or hardlink pre-planted in a shared output folder is
-  replaced, never truncated and rewritten.
+  workbook save open a short PID-named sibling with `O_CREAT|O_EXCL` and
+  `os.replace` it into place, so a symlink or hardlink pre-planted at the
+  final name is replaced and one planted at the temporary name makes the
+  write fail, never truncate and rewrite the link target.
 - **Extraction parses page 1 once.** A per-document text memo serves the
   seven call sites that each asked MuPDF for page 1, and the parts-header
   probe streams pages instead of holding every page's text at once.

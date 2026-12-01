@@ -1567,7 +1567,11 @@ def _doc_has_parts_header(doc):
 
     Pages are scanned one at a time and the search stops at the first header:
     building every page's text first defeated the early return and held the
-    whole document's text resident (MAX_PDF_PAGES=200).
+    whole document's text resident (MAX_PDF_PAGES=200). One visible change
+    follows from that stopping point: a damaged page that raises after an
+    earlier page already showed the header now counts as having one, where the
+    build-everything form discarded a header it had already read. The earlier
+    answer was the bug, so the header is authoritative.
     """
     try:
         for page in doc:
@@ -1678,7 +1682,9 @@ def _words_by_row(words):
     # Same tolerance-3 row clustering as Format 4. Row keys are kept sorted so
     # each word costs a bisect plus at most two probes, not a scan of every
     # existing bucket: a dense scanned parts list (2,000 words, 200 rows) paid
-    # ~4x10^5 comparisons per page.
+    # ~4x10^5 comparisons per page. Two live keys can sit exactly 3 apart, so a
+    # word between them is ambiguous: it joins the nearer key (ties to the
+    # lower), where the old linear scan took whichever bucket it met first.
     rows = {}
     keys = []
     for w in words:

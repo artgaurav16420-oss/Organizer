@@ -1233,34 +1233,35 @@ def _move_children_under_superseding(swapped, organized, org_boms, org_stems,
                     # every claimant keeps its own copy.
                     claimed.add(c)
                     plan_copies = sum(1 for _ in child_folder.rglob("*.pdf"))
+                    # Same bound as _copy_org_child_tree, and placed before the
+                    # dry-run branch like that copy's guard: the staging
+                    # sibling is longer than the final name, so both are
+                    # measured first. Without this a subtree past MAX_PATH
+                    # fails inside copytree and is reported only as a generic
+                    # "copy failed", while the dry run would still promise the
+                    # copy.
+                    longest = longest_dest_path(target_path, child_folder)
+                    staging_name = (f"{target_path.name}"
+                                    f".copy_tmp.{os.getpid()}")
+                    if longest is None:
+                        log(f"  WARNING: {c}: cannot measure the source "
+                            f"folder, skipping copy (manual review): "
+                            f"{target_path.relative_to(output)}")
+                        continue
+                    staged_len = (path_units(longest)
+                                  + path_units(staging_name)
+                                  - path_units(target_path.name))
+                    if staged_len > MAX_PATH or path_units(longest) > MAX_PATH:
+                        log(f"  WARNING: path too long "
+                            f"({max(staged_len, path_units(longest))} chars), "
+                            f"skipping: {longest}")
+                        continue
                     if dry_run:
                         log(f"  [DRY-RUN] copy {child_folder.relative_to(output)} -> "
                             f"{target_path.relative_to(output)}")
                     elif refuse_linked_target(target_path, output, log, c):
                         continue
                     else:
-                        # Same bound as _copy_org_child_tree: the staging
-                        # sibling is longer than the final name, so both are
-                        # measured before the copy. Without this a subtree
-                        # past MAX_PATH fails inside copytree and is reported
-                        # only as a generic "copy failed", while the parallel
-                        # path refuses it explicitly.
-                        longest = longest_dest_path(target_path, child_folder)
-                        staging_name = (f"{target_path.name}"
-                                        f".copy_tmp.{os.getpid()}")
-                        if longest is None:
-                            log(f"  WARNING: {c}: cannot measure the source "
-                                f"folder, skipping copy (manual review): "
-                                f"{target_path.relative_to(output)}")
-                            continue
-                        staged_len = (path_units(longest)
-                                      + path_units(staging_name)
-                                      - path_units(target_path.name))
-                        if staged_len > MAX_PATH or path_units(longest) > MAX_PATH:
-                            log(f"  WARNING: path too long "
-                                f"({max(staged_len, path_units(longest))} chars), "
-                                f"skipping: {longest}")
-                            continue
                         # Copy into a PID-named sibling and rename into place:
                         # a failed copy then cleans up only its own staging, and
                         # os.replace fails if another process created the target

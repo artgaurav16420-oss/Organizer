@@ -2376,6 +2376,22 @@ def test_words_by_row_clusters_by_tolerance():
     assert [w for _, w in sorted(rows[160.0])] == ["ITEM"]
 
 
+def test_words_by_row_joins_the_nearest_row_when_two_are_close():
+    # Keys settle exactly 3 points apart at their closest (a word 3 away
+    # starts its own bucket), so a word between two keys is the ambiguous
+    # case: it joins the nearer key, ties to the lower, where the former
+    # linear scan took whichever bucket it met first.
+    words = [
+        (0.0, 103.0, 0, 0, "LOW"),
+        (0.0, 100.0, 0, 0, "HIGH"),
+        (10.0, 101.5, 0, 0, "MID"),
+        (10.0, 102.0, 0, 0, "NEAR"),
+    ]
+    rows = extraction._words_by_row(words)
+    assert sorted(w for _, w in rows[100.0]) == ["HIGH", "MID"]
+    assert sorted(w for _, w in rows[103.0]) == ["LOW", "NEAR"]
+
+
 def test_bom_scan_parses_each_page_once(monkeypatch):
     # The header probe and extract_bom_from_text used to each call get_text on
     # every page; the shared memo makes the second read free.

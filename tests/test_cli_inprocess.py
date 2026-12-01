@@ -573,14 +573,16 @@ def test_cli_main_report_write_oserror(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cli_module, "run_lock_lost", lambda held: False)
     monkeypatch.setattr(cli_module, "release_run_lock", lambda held: None)
 
-    original_write_text = Path.write_text
+    original_open = os.open
 
-    def boom(self, *a, **k):
-        if self.name.startswith("organize_fermi_pdfs_report_"):
+    def boom(path, flags, *a, **k):
+        # _write_report opens its sibling with os.open rather than write_text,
+        # so the injected failure has to hit that call.
+        if "organize_fermi_pdfs_report_" in str(path):
             raise OSError("no write")
-        return original_write_text(self, *a, **k)
+        return original_open(path, flags, *a, **k)
 
-    monkeypatch.setattr(Path, "write_text", boom)
+    monkeypatch.setattr(cli_module.os, "open", boom)
     monkeypatch.setattr(sys, "argv",
                         ["organize_fermi_pdfs.py", str(in_dir),
                          "--output", str(out), "--no-ocr"])
@@ -684,6 +686,25 @@ def test_write_report_does_not_follow_a_preplanted_link(tmp_path):
     assert victim.read_text(encoding="utf-8") == "keep me\n"
     assert report.read_text(encoding="utf-8") == "ok line\n"
     assert report.stat().st_nlink == 1
+
+
+def test_write_report_refuses_a_preplanted_tmp_link(tmp_path):
+    # O_EXCL on the sibling: a link planted at the temporary name cannot be
+    # followed either, so the write fails instead of truncating its target.
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me\n", encoding="utf-8")
+    report = tmp_path / "organize_fermi_pdfs_report.txt"
+    tmp = report.with_name(f"{report.name}.~{os.getpid()}")
+    try:
+        os.link(victim, tmp)
+    except OSError:
+        pytest.skip("hardlinks unavailable on this filesystem")
+
+    with pytest.raises(OSError):
+        cli_module._write_report(report, ["ok line"])
+
+    assert victim.read_text(encoding="utf-8") == "keep me\n"
+    assert not report.exists()
 
 
 def test_usage_text_names_the_launcher_not_the_module():
