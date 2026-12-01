@@ -13,6 +13,69 @@ All notable changes to the Fermi PDF organizer are recorded here.
   then deleted as "adopted" although nothing had been adopted. The `Files` sheet
   and the Dashboard live-tree count no longer include root PDFs either, which is
   what their own "live scan of the organized tree" note always claimed.
+- **A folder name never ends in a space or dot.** `sanitize_folder_name`
+  collapsed whitespace but could still leave a trailing space, and it left a
+  trailing dot, which Win32 trims away when it creates the folder. The planned
+  name then described a folder that does not exist at that path, so
+  `is_dir_link` resolved it to the trimmed name and read the run's own folder
+  as a junction, refusing the whole subtree. Trailing dots and spaces are now
+  stripped together.
+- **A doubled separator no longer hides the revision.** `canonical_stem` turns
+  `F10126106--B` into `F10126106__B`, and `revision_token` read only the first
+  segment after the base - the empty one - so the drawing ranked as
+  revision-less and an older revision superseded it. Empty segments are
+  skipped, and the revision after them is read.
+- **A drawing name the console cannot encode no longer aborts the run.** `log()`
+  printed PDF-derived text to stdout, where cp1252 raised `UnicodeEncodeError`
+  on a name or operator path outside the code page - uncaught, possibly after
+  placement copies were written and before the `.txt` report existed.
+  Unencodable characters now print as `\uNNNN` escapes, and the `.txt` report
+  is written as UTF-8, so it keeps the real text.
+- **The parts-header check is linear again.** `PARTS_HEADER_COMBO_RE` coupled
+  `ITEM` and `FERMI` with an unbounded `.*` in both orders, which backtracked
+  quadratically on a long text-extraction line. The two tokens are now searched
+  independently on each line.
+- **An install reachable only through `TESSERACT_EXE` is exported to PyMuPDF.**
+  PyMuPDF's in-process OCR resolves Tesseract from `TESSDATA_PREFIX`,
+  `tesseract --list-langs` and `where tesseract` only, so a binary named by
+  `TESSERACT_EXE` was reported available while every OCR page read zero words.
+  Its directory is now put on `PATH`, and `TESSDATA_PREFIX` is set when
+  `tessdata` really sits beside it, exactly as for a common-dir install. A
+  prefix is never guessed for a directory that has no `tessdata`, so POSIX
+  installs keep working.
+- **The serial path probes Tesseract for library callers.**
+  `run_parallel(jobs=1)` runs in the parent process, which only the CLI startup
+  block primed. A library caller got OCR enabled but unavailable, so sparse
+  pages were recorded as scanned and then skipped. The serial branch now probes
+  once when the context is enabled but unprimed, and never resets the events
+  earlier phases recorded.
+- **Run-lock reads go through `treescan.native()`.** Every ownership check
+  opened the lock path unprefixed, so an output root at 238+ units failed with
+  ENOENT and the run both refused to start and could never read its own lock
+  again, locking the tree out permanently. All six ownership reads and the
+  output-root existence check now use the native view.
+- **A planned copy can no longer vouch for the file it is.**
+  `_folder_removable` accepted any byte-identical PDF inside the folder,
+  including a copy already at its own planned path, so pruning could delete a
+  stem's last copies and still report success. A file that is its own check now
+  keeps the folder ("already at its planned path"), and a descendant whose
+  ancestor is itself a link is not treated as a planned copy.
+- **A folder shared with another drawing is never relocated.** Repair moved a
+  folder to the planned parent of whichever candidate it saw, burying a root
+  assembly that shared the folder, and reported exit 0. `folder_foreign_pdfs`
+  is now base-aware (sheet siblings and revision or CHK exports of the same
+  part are not foreign), and a folder holding a drawing of another part, or one
+  that cannot be listed, is refused with a warning and lands in the review
+  list. A folder holding sheet siblings or old exports of the same part is
+  still movable, which it was not before.
+- **A planned folder that already exists is filled, not skipped.**
+  `_place_copy` returned false without a word when the target existed, so
+  repair quietly left the claimed copy off plan and exited 0. An existing
+  directory is now filled, an existing file is reported, and a refused copy
+  records a review entry.
+- **A refused planned copy is reported.** `reconcile_tree` recorded nothing
+  when a planned copy failed, so `--repair` exited 0 on a tree it had not
+  fixed. The refusal now lands in the review list, and the run exits 2.
 
 ### Dependencies: PyMuPDF 2.1, and the Tesseract floor moves to 5.5.4
 
