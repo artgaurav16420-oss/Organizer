@@ -106,6 +106,17 @@ NAME_SHORTEN_MAX_PASSES = 200
 # anything above the second (input untouched; operator reviews the graph).
 PLANNED_COPIES_WARN = 1000
 MAX_PLANNED_COPIES = 10000
+# Below this many PDFs the single-pass survey finishes fast enough that a
+# progress line is noise (and would churn small-batch logs, including the
+# golden dry-run log). Above it, ~10 lines are printed over the batch.
+PROGRESS_MIN = 200
+# First Tesseract release containing every advisory batch recorded in
+# THIRD_PARTY_NOTICES.md. The CLI only warns below it (its OCR calls are
+# subprocess-bounded), but extraction refuses the in-process get_textpage_ocr
+# pass below it: that call runs libtesseract inside the organizer process on
+# images rendered from an untrusted PDF, so a memory-corruption advisory there
+# is not contained by a child-process boundary.
+OCR_SECURITY_FLOOR = (5, 5, 5)
 
 # Name-planning walk bound (naming._collect_placements), as a multiple of the
 # copy cap. The walk enumerates every distinct root-to-node path, so a chain of
