@@ -576,7 +576,10 @@ def test_scan_output_tree_categorizes_by_system_dir(tmp_path):
     out = scan_output_tree(tmp_path)
 
     assert set(out) == {"tree", "sup", "orph"}
-    assert set(out["tree"]) == {tree_pdf, root_pdf}
+    assert set(out["tree"]) == {tree_pdf}
+    # A PDF at the output root was never placed there (place_files writes
+    # into stem folders only): in-place runs leave input originals at the root.
+    assert root_pdf not in out["tree"] + out["sup"] + out["orph"]
     assert out["sup"] == [sup_pdf]
     assert out["orph"] == [orph_pdf]
     assert hidden_pdf not in out["tree"] + out["sup"] + out["orph"]

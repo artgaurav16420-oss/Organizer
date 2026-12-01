@@ -506,6 +506,50 @@ def test_run_incremental_no_new_pdf_retires_archived_parked_orphan(tmp_path, mak
     assert ctx["orphans"] == []
 
 
+def test_run_incremental_in_place_keeps_parked_orphan(tmp_path, make_pdf):
+    # In-place run (output IS the input folder): the orphan's own source PDF
+    # sits at the output root, so scan_output_tree listed it under "tree" and
+    # retirement deleted the parked copy as "adopted" although nothing was
+    # placed (the log said 0 copies written).
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _write_standalone(make_pdf, folder)
+    run_full(folder, folder, False, lambda msg: None, jobs=1)
+    parked = folder / "_orphans" / "F10126108.pdf"
+    assert parked.is_file()
+
+    logged = []
+    ctx = run_incremental(folder, folder, False, logged.append, jobs=1)
+
+    assert parked.is_file()
+    assert "Retired" not in "\n".join(logged)
+    assert ctx["orphans"] == ["F10126108"]
+    assert ctx["counters"]["copies"] == 0
+    assert (folder / "F10126108.pdf").is_file()  # original untouched
+
+
+def test_run_incremental_stray_root_pdf_does_not_retire_orphan(tmp_path, make_pdf):
+    # A stray PDF at a separate --output root is not a placed copy: it must
+    # not vouch for (and delete) an unrelated parked orphan.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    make_pdf(in_dir / "F10126106.pdf", ["NAME", "Real part"])
+    stray = make_pdf(out / "F10126150.pdf", ["NAME", "Stray part"])
+    orphans_dir = out / "_orphans"
+    orphans_dir.mkdir()
+    parked = orphans_dir / "F10126150.pdf"
+    parked.write_bytes(stray.read_bytes())
+
+    logged = []
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+
+    assert parked.is_file()
+    assert "Retired" not in "\n".join(logged)
+    assert "F10126150" in ctx["orphans"]
+
+
 def test_run_incremental_dry_run_reports_planned_orphan_retirement(tmp_path, make_pdf):
     in_dir = tmp_path / "in"
     in_dir.mkdir()

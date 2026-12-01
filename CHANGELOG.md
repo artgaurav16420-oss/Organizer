@@ -4,6 +4,16 @@ All notable changes to the Fermi PDF organizer are recorded here.
 
 ## Unreleased
 
+### Fix: adversarial review round, 20 findings (highs and mediums)
+
+- **Output-root PDFs are no longer counted as live tree copies.** `place_files`
+  writes into stem folders only, so a PDF sitting directly in the output root is
+  an input original (in-place runs) or a stray file. `scan_output_tree` listed it
+  under `tree`, which let it vouch for a parked `_orphans/` copy that retirement
+  then deleted as "adopted" although nothing had been adopted. The `Files` sheet
+  and the Dashboard live-tree count no longer include root PDFs either, which is
+  what their own "live scan of the organized tree" note always claimed.
+
 ### Dependencies: PyMuPDF 2.1, and the Tesseract floor moves to 5.5.4
 
 - **`pymupdf==2.1`** (`requirements.txt`, `pyproject.toml`, and a regenerated

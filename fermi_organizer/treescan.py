@@ -109,6 +109,9 @@ def scan_output_tree(output):
              'sup': [pdf paths under _superseded*],
              'orph': [pdf paths under _orphans*]}.
     Any other '_' prefixed top-level name is excluded from all three lists.
+    A PDF directly in the output root is in no list: place_files writes into
+    stem folders only, so an in-place run (output IS the input folder) leaves
+    input originals there and anywhere else it is a stray file.
     """
     output = Path(output)
     tree, sup, orph = [], [], []
@@ -124,12 +127,18 @@ def scan_output_tree(output):
                 if not name.lower().endswith(".pdf"):
                     continue
                 p = Path(dirpath) / name
-                top = p.relative_to(out_root).parts[0]
+                rel = p.relative_to(out_root)
+                top = rel.parts[0]
                 if is_system_dir(top):
                     if top.startswith("_superseded"):
                         sup.append(p)
                     elif top.startswith("_orphans"):
                         orph.append(p)
-                else:
+                elif len(rel.parts) > 1:
+                    # Placed copies live in a stem folder, never at the root.
+                    # A root PDF is an input original (in-place runs) or a
+                    # stray file; counting it made it vouch for a parked
+                    # _orphans/ copy, which retirement then deleted as
+                    # "adopted" although nothing was adopted.
                     tree.append(p)
     return {"tree": tree, "sup": sup, "orph": orph}
