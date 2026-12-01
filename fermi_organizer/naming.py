@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Folder naming and path-length policy."""
 import os
 import re

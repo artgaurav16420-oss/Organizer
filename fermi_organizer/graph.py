@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Pure graph/revision algorithms (no filesystem side effects)."""
 import re
 from bisect import bisect_left
