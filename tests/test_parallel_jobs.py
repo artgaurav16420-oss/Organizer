@@ -227,3 +227,24 @@ def test_run_parallel_serial_probes_tesseract_once(tmp_path, monkeypatch):
     extraction.OCR.reset(enabled=False)
     extraction.run_parallel(lambda p: (p, {}), ["a.pdf"], jobs=1)
     assert len(calls) == 1
+
+
+def test_run_parallel_serial_failed_probe_is_not_repeated(tmp_path, monkeypatch):
+    # A failed probe records OCR.reason, so the serial branch does not spawn
+    # `tesseract --version` again on every later phase of the same run.
+    _point_tesseract_at(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        raise OSError("tesseract is not runnable")
+
+    monkeypatch.setattr(extraction.subprocess, "run", fake_run)
+    extraction.OCR.reset(enabled=True)
+
+    for _ in range(3):
+        extraction.run_parallel(lambda p: (p, {}), ["a.pdf"], jobs=1)
+
+    assert extraction.OCR.available is False
+    assert extraction.OCR.reason is not None
+    assert len(calls) == 1

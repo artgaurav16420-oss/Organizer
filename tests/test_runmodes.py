@@ -1228,12 +1228,22 @@ def test_cached_organized_ocr_event_still_lists_the_drawing_as_scanned(
     run_incremental(in_dir, out, False, lambda m: None, jobs=1)
 
     make_pdf(in_dir / "F10126108.pdf", ["NAME", "Later part"])
+    # The run-scoped OCR context outlives an in-process run, so its events and
+    # memos would otherwise answer for the tree copy no matter what the cache
+    # replay does. Reset them: only a replay keyed the way doc_key keys events
+    # can put the drawing back on the Scanned list.
+    extraction.OCR.reset(enabled=False)
     calls = _count_org_task(monkeypatch)
     logged = []
     ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
 
     assert "F10126107.pdf" not in calls
     assert ("F10126107", [1]) in ctx["scanned"]
+    # Replayed, not re-read: the drawing is listed, but its cached event adds
+    # no OCR-report line (or seconds) to a run that did not OCR it.
+    assert extraction.OCR.events
+    assert not any("f10126107" in line.lower()
+                   for line in extraction.OCR.report_lines())
 
 
 def test_run_incremental_precheck_ignores_phantom_cycle_fanout(
@@ -3467,3 +3477,140 @@ def test_run_incremental_chk_is_archived_against_a_sheeted_live_base(
                 if p.parent.name != "_superseded"]
     assert "UNAPPROVED CHK" in text
     assert ctx["chk"] == []
+
+
+def test_run_incremental_new_sheet_lands_beside_its_siblings(tmp_path, make_pdf):
+    # A sheet the tree does not hold is a new drawing, not a revision of the
+    # sibling that shares its base: nothing is archived, and both existing
+    # sheets keep their folder and child subtree.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126106_A___DWG1.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Sheet one"])
+    make_pdf(in_dir / "F10126106_A___DWG2.pdf",
+             ["FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Sheet two"])
+    make_pdf(in_dir / "F10126107.pdf", ["NAME", "Child one"])
+    make_pdf(in_dir / "F10126108.pdf", ["NAME", "Child two"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+
+    make_pdf(in_dir / "F10126106_B___DWG3.pdf",
+             ["FERMI PART LIST", "F10126109 CHILD PART", "NAME", "Sheet three"])
+    make_pdf(in_dir / "F10126109.pdf", ["NAME", "Child three"])
+    logged = []
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    live = {p.name: p for p in out.rglob("F10126106_*.pdf")
+            if p.parent.name != "_superseded"}
+    assert set(live) == {"F10126106_A___DWG1.pdf", "F10126106_A___DWG2.pdf",
+                         "F10126106_B___DWG3.pdf"}
+    assert live["F10126106_B___DWG3.pdf"].parent.name == "F10126106 Sheet three"
+    assert (live["F10126106_B___DWG3.pdf"].parent / "F10126109 Child three"
+            / "F10126109.pdf").is_file()
+    assert not (out / "_superseded").exists() or \
+        not list((out / "_superseded").glob("F10126106_*.pdf"))
+    assert "supersedes organized" not in text
+    assert ctx["placement_refused"] is False
+
+
+def test_run_incremental_sheet_set_over_one_untokened_copy(tmp_path, make_pdf):
+    # One untokened tree copy can stand in for the first sheet of a set, but
+    # only for one: re-offering the consumed stem made the second swap hit an
+    # empty stem ("placing as a new PDF") instead of landing beside the first.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126106_A.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Plain sheet"])
+    make_pdf(in_dir / "F10126107.pdf", ["NAME", "Child one"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    assert (out / "F10126106 Plain sheet" / "F10126106_A.pdf").is_file()
+
+    make_pdf(in_dir / "F10126106_B___DWG1.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Plain sheet"])
+    make_pdf(in_dir / "F10126106_B___DWG2.pdf",
+             ["FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Second sheet"])
+    make_pdf(in_dir / "F10126108.pdf", ["NAME", "Child two"])
+    logged = []
+    run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    live = {p.name for p in out.rglob("F10126106_*.pdf")
+            if p.parent.name != "_superseded"}
+    assert live == {"F10126106_B___DWG1.pdf", "F10126106_B___DWG2.pdf"}
+    assert (out / "_superseded" / "F10126106_A.pdf").is_file()
+    assert text.count("supersedes organized F10126106_A") == 1
+    assert "no organized copy" not in text
+
+
+def test_run_incremental_lists_a_failed_copy_under_unplaced(
+        tmp_path, make_pdf, monkeypatch):
+    # A copy a guard refused under a root that DID place leaves no trace in
+    # graph reachability, so incremental must pass place_files' failed set or
+    # the stem appears under neither Roots nor Unplaced.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    _write_parent(make_pdf, in_dir)
+    _write_child(make_pdf, in_dir)
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+
+    make_pdf(in_dir / "F10126109.pdf", [
+        "FERMI PART LIST", "F10126110 MIDDLE PART", "F10126111 LOST PART",
+        "NAME", "New assembly"])
+    make_pdf(in_dir / "F10126110.pdf", ["NAME", "Middle part"])
+    make_pdf(in_dir / "F10126111.pdf", ["NAME", "Lost part"])
+    real = fsops._copy_atomic
+
+    def flaky(src, dst, root):
+        if Path(dst).name == "F10126111.pdf":
+            raise OSError("disk full")
+        return real(src, dst, root)
+
+    monkeypatch.setattr(fsops, "_copy_atomic", flaky)
+    logged = []
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    assert ctx["placement_refused"] is False
+    assert "--- Unplaced PDFs" in text
+    unplaced = text.split("--- Unplaced PDFs", 1)[1]
+    assert "F10126111" in unplaced
+    assert "F10126110" not in unplaced
+
+
+def test_org_cache_fingerprint_tracks_every_input(monkeypatch):
+    # A constant fingerprint (or one missing a field) replays stale records
+    # after a release, a PyMuPDF bump, or a Tesseract install.
+    from fermi_organizer.extraction import OCR
+
+    base = runmodes._org_cache_fingerprint()
+    variants = [
+        ("ORG_CACHE_VERSION", runmodes.ORG_CACHE_VERSION + 1),
+        ("PDF_ENGINE_VERSION", "0.0.0-test"),
+        ("_EXTRACTION_DIGEST", "0000000000000000"),
+    ]
+    for name, value in variants:
+        monkeypatch.setattr(runmodes, name, value)
+        assert runmodes._org_cache_fingerprint() != base, name
+        monkeypatch.undo()
+    monkeypatch.setattr(OCR, "available", not OCR.available)
+    assert runmodes._org_cache_fingerprint() != base, "OCR.available"
+    monkeypatch.undo()
+    monkeypatch.setattr(OCR, "version", "9.9.9-test")
+    assert runmodes._org_cache_fingerprint() != base, "OCR.version"
+
+
+def test_extraction_digest_covers_extraction_and_config():
+    # config.py holds the regexes and tolerances that shape a record, so a
+    # digest over extraction.py alone would replay stale decisions.
+    import hashlib
+
+    pkg = Path(runmodes.__file__).parent
+    digest = hashlib.sha256()
+    for name in ("extraction.py", "config.py"):
+        digest.update(name.encode("utf-8"))
+        digest.update((pkg / name).read_bytes())
+
+    assert runmodes._extraction_digest() == digest.hexdigest()[:16]

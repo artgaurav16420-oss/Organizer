@@ -136,3 +136,14 @@ def test_names_from_tree_takes_the_first_nested_candidate_only(tmp_path):
     (tmp_path / "b" / "F10126106 Alpha name").mkdir()
     (tmp_path / "a" / "F10126106 Beta name").mkdir()
     assert names_from_tree(tmp_path) == {"F10126106": "Beta name"}
+
+
+def test_names_from_tree_root_wins_over_a_nested_copy_sorting_first(tmp_path):
+    # The old walk visited every root-level folder before any nested one; a
+    # plain sort by path visits "A COP/..." first because "A COP" < "F10126106",
+    # which let a stale nested copy outvote the authoritative root name. The
+    # stale NAME sorts first so the conflict tie-break cannot hide the order.
+    out = tmp_path / "out"
+    (out / "A COP" / "F10126106 Alpha stale").mkdir(parents=True)
+    (out / "F10126106 Root name").mkdir()
+    assert names_from_tree(out) == {"F10126106": "Root name"}

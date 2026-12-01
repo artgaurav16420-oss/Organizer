@@ -2708,3 +2708,14 @@ def test_place_files_builds_one_copy_counter(tmp_path, monkeypatch):
                         {"F10126106": pdf}, folder, True, lambda m: None)
     assert total == 1
     assert len(calls) == 1, f"copy counter built {len(calls)} times"
+
+
+def test_run_lock_uncreatable_output_raises_lock_unavailable(tmp_path, monkeypatch):
+    # The documented "uncreatable output exits 1" depends on the mapping: a
+    # bare OSError would escape a caller's `except LockUnavailableError`.
+    def boom(*_args, **_kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(fsops.os, "makedirs", boom)
+    with pytest.raises(LockUnavailableError):
+        acquire_run_lock(tmp_path / "uncreatable", False, lambda m: None)

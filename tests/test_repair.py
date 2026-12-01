@@ -968,3 +968,31 @@ def test_reconcile_removal_deletes_through_a_prefixed_root(tmp_path, make_pdf,
     assert counts["removed"] == 1
     assert calls, "the duplicate folder was not removed through rmtree"
     assert calls[0].startswith("\\\\?\\"), calls[0]
+
+
+def test_reconcile_refuses_a_folder_holding_a_sibling_sheet(tmp_path):
+    # Sheet siblings of one base are different drawings with their own planned
+    # folders, so a folder holding both cannot be moved onto either of them:
+    # the move would bury one sheet under the other's name.
+    from fermi_organizer.fsops import FolderMoves, reconcile_tree
+
+    out = tmp_path / "out"
+    wrong = out / "WRONG" / "F10126106 Sheet one"
+    wrong.mkdir(parents=True)
+    (wrong / "F10126106_A___DWG1.pdf").write_bytes(b"%PDF-1.4\nsheet 1")
+    (wrong / "F10126106_A___DWG2.pdf").write_bytes(b"%PDF-1.4\nsheet 2")
+    organized = {"F10126106_A___DWG1": [wrong / "F10126106_A___DWG1.pdf"],
+                 "F10126106_A___DWG2": [wrong / "F10126106_A___DWG2.pdf"]}
+    planned = {"F10126106_A___DWG1": [("A", "F10126106 Sheet one")],
+               "F10126106_A___DWG2": [("A", "F10126106 Sheet two")]}
+    logged = []
+
+    counts, review = reconcile_tree(organized, planned, out, False,
+                                    logged.append, FolderMoves())
+
+    assert counts["moved"] == 0
+    assert review and all("refused" in r for r in review)
+    assert (wrong / "F10126106_A___DWG1.pdf").is_file()
+    assert (wrong / "F10126106_A___DWG2.pdf").is_file()
+    assert not (out / "A").exists()
+    assert any("folder shared with F10126106_A___DWG2.pdf" in m for m in logged)

@@ -508,11 +508,18 @@ class _OcrContext:
         """Human-readable OCR summary lines for the run report.
 
         One line per scanned PDF with its OCR pages, USED ON, NAME and BOM
-        counts, then a totals line. Empty when OCR never ran.
+        counts, then a totals line. Empty when OCR never ran. Events replayed
+        from the organized-extraction cache are left out: their pages and
+        fields are reused from an earlier run, so listing them (or their
+        timing) would credit this run with OCR work it did not do.
         """
         lines = []
         total_pages, total_secs = 0, 0.0
-        for path, ev in sorted(self.events.items()):
+        live = [(p, ev) for p, ev in sorted(self.events.items())
+                if not ev.get("cached")]
+        if not live:
+            return lines
+        for path, ev in live:
             stem = Path(path).name
             pages = ", ".join(str(p + 1) for p in sorted(ev["pages"]))
             fields = []
@@ -530,7 +537,7 @@ class _OcrContext:
             lines.append(f"  {stem}: page(s) {pages}: " + "; ".join(fields))
             total_pages += len(ev["pages"])
             total_secs += ev["secs"]
-        lines.append(f"  OCR total: {len(self.events)} pdf(s), {total_pages} page(s), "
+        lines.append(f"  OCR total: {len(live)} pdf(s), {total_pages} page(s), "
                      f"{total_secs:.1f}s")
         return lines
 
@@ -568,6 +575,19 @@ class _OcrContext:
 
     def merge_events(self, delta):
         """Fold a worker's `event_delta` back into the parent's event map."""
+        self._merge(delta, cached=False)
+
+    def replay_events(self, events):
+        """Fold OCR events recorded by an earlier run into this one.
+
+        A cache hit re-uses the record, so it keeps its pages/NAME/BOM (the
+        Scanned sheet and the NAME vote still see the drawing) and is marked
+        `cached`: it contributes no seconds and no line to `report_lines`,
+        which describes OCR work this run actually did.
+        """
+        self._merge(events, cached=True)
+
+    def _merge(self, delta, cached):
         for k, ev in (delta or {}).items():
             cur = self.events.setdefault(k, {"pages": set(), "used_on": None,
                                              "name": None, "bom": [], "secs": 0.0})
@@ -580,11 +600,25 @@ class _OcrContext:
                 if v not in cur["bom"]:
                     cur["bom"].append(v)
             cur["secs"] += ev.get("secs", 0.0)
+            if cached:
+                cur["cached"] = True
 
 
 # Run-scoped singleton (deliberate, not hidden global state): cli resets it
 # once per run and worker processes re-init it per process.
 OCR = _OcrContext()
+
+
+def ocr_event_key(path):
+    """`OCR.events` key for one PDF path, exactly as `doc_key` builds it.
+
+    A document opened through `_open_pdf` reports the native path as its name,
+    so the cache must store and look up events under the same normalised
+    string; a raw path misses on Windows (case-insensitive, backslash
+    normalised) and a cache hit would then replay no OCR event at all.
+    """
+    return os.path.normcase(str(_native(path)))
+
 
 # Test seam: monkeypatch to intercept PDF opening in the worker tasks.
 def _native(path):

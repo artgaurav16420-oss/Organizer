@@ -1142,15 +1142,23 @@ def find_latest_report(folder):
     return reports[-1] if reports else None
 
 
-def folder_foreign_pdfs(folder, stem):
+def folder_foreign_pdfs(folder, stem, co_resident=None):
     """PDFs directly in `folder` that belong to a different drawing than `stem`.
 
-    One drawing is one base number (`stem.split("_")[0]`): its sheet siblings
-    (`F10126106` / `F10126106___DWG1`) and its revision/CHK exports share that
-    base and live in the same folder by plan, so they are not foreign. A PDF of
-    another drawing makes the folder shared (NAME/revision collision in
-    placement, hand-made input trees); moving it would relocate unrelated
-    files. Nested entries are always this stem's descendants by construction.
+    `co_resident(found)` decides whether another PDF's stem may share this
+    folder. The default compares base numbers (`stem.split("_")[0]`): a
+    drawing's revision and CHK exports carry their own stem but one base and
+    share a folder by plan, and the default is only reached by a caller that
+    moves the folder whole without renaming it. A PDF of another drawing makes
+    the folder shared (NAME/revision collision in placement, hand-made input
+    trees); moving it would relocate unrelated files. Nested entries are
+    always this stem's descendants by construction.
+
+    A caller that renames or re-homes the folder knows the plan and passes a
+    stricter predicate: a sheet set does NOT share a folder (`F10126106___DWG1`
+    and `___DWG2` have different names), so a sibling sheet is a different
+    drawing's file here and would be buried by the move. `reconcile_tree` and
+    `normalize_folder_names` pass "the plan puts it in this same folder".
     Returns None when the folder cannot be listed (caller must fail safe).
     """
     base = stem.split("_")[0]
@@ -1163,9 +1171,29 @@ def folder_foreign_pdfs(folder, stem):
         if not p.is_file() or p.suffix.lower() != ".pdf":
             continue
         found = canonical_stem(p.stem)
-        if not found or found.split("_")[0] != base:
+        if not found:
+            foreign.append(p)
+            continue
+        # The folder holds `stem`'s own PDF by definition - a caller's plan
+        # may not even list `stem` (adoption places it from the new graph).
+        same = (found == stem
+                or (co_resident(found) if co_resident is not None
+                    else found.split("_")[0] == base))
+        if not same:
             foreign.append(p)
     return foreign
+
+
+def _planned_here(planned, output, target):
+    """Co-residency predicate: `s` is also planned into `target`.
+
+    `_move_folder` moves a folder to a planned path; a stem the plan puts in
+    the same target legitimately shares it (two sheets whose NAMEs collide),
+    while a stem planned anywhere else is another drawing's file.
+    """
+    def co_resident(s):
+        return any(output.joinpath(*rel) == target for rel in planned.get(s, ()))
+    return co_resident
 
 
 def _same_bytes(a, b):
@@ -1814,7 +1842,7 @@ def refuse_linked_target(target, output, log, label):
 
 
 def _move_folder(stem, folder, target, output, dry_run, log, moved_dirs,
-                 organized, lock):
+                 organized, lock, planned=None):
     """Move a folder (with its subtree) to `target`; False when refused.
 
     Refused for an existing destination, a resulting path over MAX_PATH, a
@@ -1823,6 +1851,10 @@ def _move_folder(stem, folder, target, output, dry_run, log, moved_dirs,
     different drawing directly inside it would be carried along and buried
     (repair would then report success over a destroyed tree). Fail safe and
     leave it for review, as placement's shared-folder rule does.
+
+    `planned` (graph.planned_paths) narrows what shares the folder: a sibling
+    sheet of `stem` is another drawing, because the plan gives each sheet its
+    own folder. Without it the base number decides (see `folder_foreign_pdfs`).
     """
     if _is_dir_link(folder):
         log(f"  WARNING: {stem}: source is a symlink/junction, refusing move "
@@ -1841,7 +1873,9 @@ def _move_folder(stem, folder, target, output, dry_run, log, moved_dirs,
         return False
     source = live_source(folder, moved_dirs)
     if source is not None:
-        foreign = folder_foreign_pdfs(source, stem)
+        co_resident = (_planned_here(planned, output, target)
+                       if planned is not None else None)
+        foreign = folder_foreign_pdfs(source, stem, co_resident)
         if foreign is None:
             log(f"  WARNING: {stem}: could not list folder, refusing move "
                 f"(manual review): {folder.relative_to(output)}")
@@ -1962,7 +1996,7 @@ def reconcile_tree(organized, planned, output, dry_run, log, moved_dirs,
             if missing and not _exists(missing[0]):
                 target = missing.pop(0)
                 if _move_folder(stem, folder, target, output, dry_run, log,
-                                moved_dirs, organized, lock):
+                                moved_dirs, organized, lock, planned=planned):
                     counts["moved"] += 1
                     keep.append(target)
                 else:

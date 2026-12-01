@@ -2217,3 +2217,19 @@ def test_detect_watermark_fails_open_when_every_check_raises():
                      "watermark annotation check failed",
                      "watermark visual check failed"):
         assert expected in text
+
+
+def test_parts_header_accepts_fermi_before_item_on_one_line(tmp_path):
+    # The split search must match either order; the deleted combo regex had a
+    # FERMI-then-ITEM alternative, and nothing else pins it on one line.
+    pdf = tmp_path / "F10126106.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=2000, height=400)
+    page.insert_text((10, 40), "FERMI #" + " " * 800 + "ITEM", fontsize=8)
+    page.insert_text((10, 60), "F10126107 CHILD PART", fontsize=8)
+    doc.save(str(pdf))
+    doc.close()
+
+    entries, _method, _issues = extraction.extract_bom_entries(pdf)
+
+    assert ("F10126107", 1, "text-fallback", "CHILD PART") in entries

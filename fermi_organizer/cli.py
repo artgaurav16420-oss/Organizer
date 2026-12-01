@@ -263,10 +263,13 @@ def _write_artifacts(ctx, args, output, report_path, run_time, log, log_lines,
             "orphan/archive copies still ran); review the "
             "BOM graph (report + workbook still written)")
 
-    if OCR.enabled and OCR.events:
+    # Cache-replayed events are excluded by report_lines, so an all-reused
+    # run has nothing to report here.
+    ocr_lines = OCR.report_lines() if OCR.enabled and OCR.events else []
+    if ocr_lines:
         log("")
         log("--- OCR (scanned pages) ---")
-        for line in OCR.report_lines():
+        for line in ocr_lines:
             log(line)
 
     if had_tree:
@@ -318,7 +321,8 @@ def _console_safe(msg, stream=None):
     on a default Windows install) makes print() raise UnicodeEncodeError;
     uncaught, that aborts the run - possibly after placement copies were
     written and before the .txt report exists. Unencodable characters are
-    rendered as visible \\uNNNN escapes, the same treatment _plain_log_text
+    rendered as visible backslash escapes (\\xNN, \\uNNNN or \\UXXXXXXXX,
+    whichever `backslashreplace` picks), the same treatment _plain_log_text
     gives control characters. The .txt report keeps the real text: it is
     written as UTF-8, so only the console line is degraded.
     """

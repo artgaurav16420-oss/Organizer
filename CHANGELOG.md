@@ -29,8 +29,9 @@ All notable changes to the Fermi PDF organizer are recorded here.
   printed PDF-derived text to stdout, where cp1252 raised `UnicodeEncodeError`
   on a name or operator path outside the code page - uncaught, possibly after
   placement copies were written and before the `.txt` report existed.
-  Unencodable characters now print as `\uNNNN` escapes, and the `.txt` report
-  is written as UTF-8, so it keeps the real text.
+  Unencodable characters now print as visible backslash escapes (`\xNN`,
+  `\uNNNN`, or `\UXXXXXXXX` beyond the BMP), and the `.txt` report is written
+  as UTF-8, so it keeps the real text.
 - **The parts-header check is linear again.** `PARTS_HEADER_COMBO_RE` coupled
   `ITEM` and `FERMI` with an unbounded `.*` in both orders, which backtracked
   quadratically on a long text-extraction line. The two tokens are now searched
@@ -63,11 +64,13 @@ All notable changes to the Fermi PDF organizer are recorded here.
 - **A folder shared with another drawing is never relocated.** Repair moved a
   folder to the planned parent of whichever candidate it saw, burying a root
   assembly that shared the folder, and reported exit 0. `folder_foreign_pdfs`
-  is now base-aware (sheet siblings and revision or CHK exports of the same
-  part are not foreign), and a folder holding a drawing of another part, or one
-  that cannot be listed, is refused with a warning and lands in the review
-  list. A folder holding sheet siblings or old exports of the same part is
-  still movable, which it was not before.
+  now takes a co-residency predicate and the rename/re-home call sites pass
+  the plan: a stem the plan puts in the same folder (including two sheets of
+  one base whose names collide) shares it, while a drawing planned anywhere
+  else - a sibling sheet included - is foreign. A folder holding a foreign
+  drawing, or one that cannot be listed, is refused with a warning and lands in
+  the review list. A folder holding old exports of the same drawing is still
+  movable, which it was not before.
 - **A planned folder that already exists is filled, not skipped.**
   `_place_copy` returned false without a word when the target existed, so
   repair quietly left the claimed copy off plan and exited 0. An existing
@@ -88,29 +91,38 @@ All notable changes to the Fermi PDF organizer are recorded here.
   by the claimant's own BOM lost its direct copy when it arrived in the same
   batch as its intermediate parent, so the tree depended on batch grouping.
   Only the root's own pair is marked now.
-- **Incremental and repair report the same roots and unplaced files as full
-  mode.** The Roots sheet, the ROOTS KPI and the Unplaced section came from the
-  plan rather than from what the run placed, so a cap-dropped root named a
-  folder that was never created and its stranded PDFs appeared nowhere. Both
-  now come from the roots placement actually copied for, with parked
-  `_orphans/` copies subtracted.
+- **Incremental and repair report the same roots as full mode.** The Roots
+  sheet, the ROOTS KPI and the Unplaced section came from the plan rather than
+  from what the run placed, so a cap-dropped root named a folder that was never
+  created and its stranded PDFs appeared nowhere. Both now come from the roots
+  placement actually copied for, with parked `_orphans/` copies subtracted.
+  Incremental also passes `place_files`' failed set, so a stem whose copy met a
+  guard is listed under Unplaced exactly as full mode lists it. Repair keeps
+  its own review list, which names the folder it refused to touch.
 - **A delta no longer re-extracts the whole tree.** Incremental and repair
   re-open every organized PDF so their reported decisions stay whole-tree,
   which meant full-archive OCR on every batch. `_scan_organized` now reuses a
   per-stem record from `.fermi_organizer_org_cache.json` at the output root
   when the tree copy's size and mtime match, replays its OCR event so NAME
   votes and the Scanned sheet are unchanged, and re-extracts anything new,
-  changed, unreadable or errored. The fingerprint carries the record version,
-  the OCR mode, the PyMuPDF version and a digest of `extraction.py`, so an
-  upgraded tool never replays an old decision. Dry runs read the cache but
-  never write it.
+  changed, unreadable or errored. The event is keyed the way `doc_key` keys
+  `OCR.events` (`ocr_event_key`, `os.path.normcase` of the native path), so a
+  hit on Windows replays instead of silently storing `ocr: null`. Replayed
+  events are marked cached: they add no OCR-report line and no seconds, since
+  that work belongs to the run that did it. The fingerprint carries the record
+  version, the OCR mode, OCR availability and the Tesseract version, the
+  PyMuPDF version and a digest of `extraction.py` plus `config.py` (whose
+  regexes and tolerances decide what a record holds), so an upgraded tool or a
+  newly installed Tesseract never replays an old decision. Dry runs read the
+  cache but never write it.
 - **The workbook walks the output tree once.** `names_from_tree` and the
   workbook scan enumerated the same unchanged tree back to back, each resolving
   every directory twice for the link check. `treescan.walk_output_tree` now
   returns the PDF lists and the live directories in one pruned walk,
-  `names_from_tree` sorts that list to the order its own walk produced, and the
-  workbook takes the same scan. A 3,000-folder tree drops from about 2.9 s of
-  enumeration to 1.5 s per workbook pass.
+  `names_from_tree` sorts that list shallower-first to keep the old walk's
+  "a root folder wins over a stale nested copy" rule, and the workbook takes
+  the same scan. A 3,000-folder tree drops from about 2.9 s of enumeration to
+  1.5 s per workbook pass.
 - **A first dry-run into a fresh `--output` takes the run lock.** The lock was
   skipped when the folder did not exist, yet the post-work creates it to write
   the shared workbook and `<xlsx>.history.json`; a concurrent run's unlocked
@@ -127,10 +139,14 @@ All notable changes to the Fermi PDF organizer are recorded here.
   arriving at once had only its first sheet swapped, the rest placed as new
   PDFs while the tree kept the old sheet. Matching is now keyed on
   `(base, sheet token)`. An incoming sheet the tree does not hold falls back to
-  the base's highest revision, preferring one no other new sheet has claimed,
-  so a sheeted export still bumps an untokened tree copy and a set arriving
-  over one untokened copy promotes every sheet. A `CHK` against a sheeted base
-  still ranks as unapproved and is archived.
+  an untokened tree copy only - the plain stem is its own sheet, so a sheeted
+  export still bumps it - and a tokened sibling is never taken: it is a
+  different drawing that must stay live. One untokened copy promotes the first
+  sheet of a set into its folder; every further sheet is placed as a new
+  drawing beside it, never over the sibling the round already consumed. A
+  `CHK` against a sheeted base still ranks as unapproved and is archived.
+  Repair is the exception: its sheets come from one archived revision, so
+  every one of them is promoted over the single tree copy they replace.
 
 ### Dependencies: PyMuPDF 2.1, and the Tesseract floor moves to 5.5.4
 

@@ -17,10 +17,12 @@ def names_from_tree(output, dirs=None):
 
     `dirs` is a `treescan.walk_output_tree` subdirectory list, for a caller
     that already walked the tree (the workbook does, so the same unchanged
-    tree is not enumerated twice). Sorted by relative path here - the order
-    the old top-down, per-level-sorted walk produced - so a root folder
-    still wins over a stale nested copy and the first nested candidate is
-    the same one.
+    tree is not enumerated twice). Sorted shallower-first here - the one
+    property of the old top-down walk this rule depends on, since it visits
+    a directory's children before descending - so a root folder still wins
+    over a stale nested copy and the first nested candidate is the same one.
+    Sorting by path alone is not enough: "A COP/a nested" precedes
+    "B ROOT" lexicographically, but the old walk saw B ROOT first.
     """
     names = {}
     conflicts = defaultdict(set)
@@ -30,7 +32,8 @@ def names_from_tree(output, dirs=None):
             return names
         dirs = walk_output_tree(o)["dirs"]
     for d in sorted((Path(d) for d in dirs),
-                    key=lambda p: p.relative_to(o).parts):
+                    key=lambda p: (len(p.relative_to(o).parts),
+                                   p.relative_to(o).parts)):
         rel = d.relative_to(o)
         if is_system_dir(d.name) or " " not in d.name:
             continue
