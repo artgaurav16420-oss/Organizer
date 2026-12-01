@@ -11,6 +11,7 @@ risking duplicate or missing issues. An OSV query that fails for any locked
 distribution also fails the run: a gate that could not see must not report a
 clean sweep.
 """
+import http.client
 import json
 import re
 import subprocess
@@ -100,9 +101,11 @@ def check_advisories(open_titles):
             continue
         try:
             advisories = advisories_for(package, version)
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, http.client.HTTPException) as e:
             # Query the remaining packages first: a single flaky endpoint must
-            # not hide an advisory against every package after it.
+            # not hide an advisory against every package after it. A truncated
+            # response raises http.client.IncompleteRead, which is an
+            # HTTPException, not an OSError, so it is caught alongside.
             print(f"ERROR: OSV query failed for {package} {version}: {e}")
             unqueried.append(package)
             continue

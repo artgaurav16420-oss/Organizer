@@ -168,6 +168,33 @@ def test_advisory_check_fails_the_run_when_any_query_fails():
     assert set(queried) == set(pins), "a failure must not stop later queries"
 
 
+def test_advisory_check_treats_a_truncated_response_as_a_failed_query():
+    # urlopen().read() raises http.client.IncompleteRead on a truncated
+    # response: an HTTPException, not an OSError. It used to escape
+    # check_advisories after the first pin, so the remaining pins were never
+    # queried and the run died with a traceback instead of the reported gap.
+    import http.client
+    import pytest
+
+    watch = _load_watch()
+    pins = watch.locked_pins()
+    failing = sorted(pins)[0]
+    queried = []
+
+    def flaky(pkg, ver):
+        queried.append(pkg)
+        if pkg == failing:
+            raise http.client.IncompleteRead(b"partial")
+        return []
+
+    watch.advisories_for = flaky
+    watch._track = lambda title, body: None
+    with pytest.raises(SystemExit) as exc:
+        watch.check_advisories([])
+    assert exc.value.code == 1
+    assert set(queried) == set(pins), "a truncated response must not stop later queries"
+
+
 def test_advisory_check_covers_every_locked_distribution():
     # CI installs requirements.lock, so an advisory against a transitive pin
     # (numpy, onnxruntime, ...) must reach the watcher. Only the two manifest
