@@ -2420,20 +2420,30 @@ def test_run_lock_ownership_reads_past_max_path(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "read_bytes", blind_read_bytes)
     logged = []
+    held = []
     try:
         lock = acquire_run_lock(root, False, logged.append)
         assert lock is not None
+        held.append(lock)
         assert run_lock_lost(lock) is False
         assert fsops._heartbeat_beat(lock, fsops._heartbeats[str(lock)][3]) is True
         release_run_lock(lock)
+        held.remove(lock)
         assert not fsops._exists(root / RUN_LOCK_NAME)
 
         # A leftover lock must not lock the tree out: the next run acquires.
         lock2 = acquire_run_lock(root, False, logged.append)
         assert lock2 is not None
+        held.append(lock2)
         release_run_lock(lock2)
+        held.remove(lock2)
         assert not fsops._exists(root / RUN_LOCK_NAME)
     finally:
+        # An assertion above can abort before the release, and deleting the
+        # tree alone would leave the heartbeat thread and its _heartbeats
+        # entry alive for the rest of the process.
+        for held_lock in held:
+            release_run_lock(held_lock)
         shutil.rmtree("\\\\?\\" + str(tmp_path), ignore_errors=True)
 
 
@@ -2463,13 +2473,21 @@ def test_run_lock_protects_an_output_root_past_max_path(tmp_path, monkeypatch):
         return real_read_bytes(self)
 
     monkeypatch.setattr(Path, "read_bytes", blind_read_bytes)
+    held = []
     try:
         lock = acquire_run_lock(root, False, lambda m: None)
         assert lock is not None, "a long output root must still take the lock"
+        held.append(lock)
         assert run_lock_lost(lock) is False
         release_run_lock(lock)
+        held.remove(lock)
         assert not fsops._exists(root / RUN_LOCK_NAME)
     finally:
+        # An assertion above can abort before the release, and deleting the
+        # tree alone would leave the heartbeat thread and its _heartbeats
+        # entry alive for the rest of the process.
+        for held_lock in held:
+            release_run_lock(held_lock)
         shutil.rmtree("\\\\?\\" + str(tmp_path), ignore_errors=True)
 
 
