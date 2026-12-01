@@ -26,7 +26,7 @@ OPENPYXL_PIN_RE = re.compile(r"^openpyxl==([^\s#]+)", re.M)
 LOCK_REQ_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s\\]+)", re.M)
 OPENPYXL_PYPROJECT_PIN_RE = re.compile(r'"openpyxl==([^"]+)"', re.M)
 OPENPYXL_LOCK_PIN_RE = re.compile(r"^openpyxl==([^\s\\]+)", re.M)
-TESS_PIN = "5.5.4"
+TESS_PIN = "5.5.5"
 TESS_API = "https://api.github.com/repos/tesseract-ocr/tesseract/releases/latest"
 OSV_API = "https://api.osv.dev/v1/query"
 LABEL = "cve-watch"
@@ -197,14 +197,17 @@ def check_tesseract(open_titles):
         print("tesseract tracking issue already open; nothing to do")
         return
     _track(
-        f"Tesseract {latest} released - re-check model-file advisories "
+        f"Tesseract {latest} released - re-check security advisories "
         f"(floor is {TESS_PIN})",
         ("A newer Tesseract release exists upstream.\n\n"
          f"- Floor: `{TESS_PIN}` (README)\n"
          f"- Latest: `{latest}`\n\n"
-         "Standing action (THIRD_PARTY_NOTICES.md): verify whether this "
-         "release fixes the CVE-2026-88047..-88054 model-file advisories; "
-         "if so, raise the floor in README and THIRD_PARTY_NOTICES.md."))
+         "Standing action (THIRD_PARTY_NOTICES.md): check the release notes "
+         "and the project's GitHub advisories for anything affecting the "
+         "current floor - both the model-file deserialization batch "
+         "(CVE-2026-88047..-88054) and the 2026-11-26 GHSA batch, most of "
+         "which are image-triggered. If the release fixes one, raise the "
+         "floor in README, THIRD_PARTY_NOTICES.md and TESS_PIN together."))
 
 
 def check_openpyxl(open_titles):

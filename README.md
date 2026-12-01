@@ -36,7 +36,7 @@ batches are all handled.
 | Python | 3.11 or newer |
 | PyMuPDF | `==2.2` (required) |
 | openpyxl | `==3.1.5` (optional — only the `.xlsx` workbook) |
-| Tesseract OCR | Optional — needed only for scanned (image-only) PDFs; 5.5.4+ recommended |
+| Tesseract OCR | Optional — needed only for scanned (image-only) PDFs; 5.5.5+ recommended |
 
 Tesseract is auto-detected via the `TESSERACT_EXE` environment variable, then `PATH`,
 then the common install directories (`C:\Program Files\Tesseract-OCR`,
@@ -311,8 +311,11 @@ is not required.
   [`docs/adr/0004-python-311-floor.md`](docs/adr/0004-python-311-floor.md).
   The ONNX layout model 2.x imports is disabled at import: it makes
   `find_tables()` ~4x slower for no benefit to parts lists.
-- Tesseract OCR: 5.5.4 or newer recommended. 5.5.4 fixes the eight model-file
-  deserialization advisories (CVE-2026-88047..-88054, published 2026-09-10)
-  that applied to 5.5.3 and earlier; they trigger only on a malicious
-  tessdata `.traineddata`, never on drawings, see
+- Tesseract OCR: 5.5.5 or newer recommended. 5.5.4 fixed the eight model-file
+  deserialization advisories (CVE-2026-88047..-88054) that applied to 5.5.3
+  and earlier, which trigger only on a malicious tessdata `.traineddata`, never
+  on drawings. 5.5.5 fixes nine further advisories (2026-11-26, six of them
+  high), eight of which are triggered by crafted or odd-geometry page images
+  rather than a model file — the floor moved again for that reason. Both are
+  bounded here by subprocess timeouts, see
   [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
