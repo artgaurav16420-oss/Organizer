@@ -404,6 +404,39 @@ def test_repair_promotes_every_sheet_at_the_top_archived_revision(tmp_path, make
     assert {"f10197062_b_dwg1.pdf", "f10197062_b_dwg2.pdf"} <= live
 
 
+def test_repair_promotes_every_sheet_of_an_archived_revision(tmp_path, make_pdf):
+    # The live copy is a sheet set and the archive holds the same sheets at a
+    # higher revision. Each archived sheet must pair with its own sheet, so both
+    # promote in one pass (a per-base pairing swapped one and stranded the other).
+    src = tmp_path / "in"
+    src.mkdir()
+    make_pdf(src / "F10126106_A___DWG1.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Sheet one"])
+    make_pdf(src / "F10126106_A___DWG2.pdf",
+             ["FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Sheet two"])
+    make_pdf(src / "F10126107.pdf", ["NAME", "Child one"])
+    make_pdf(src / "F10126108.pdf", ["NAME", "Child two"])
+    out = tmp_path / "out"
+    run_full(src, out, False, lambda m: None, jobs=1)
+
+    sup = out / "_superseded"
+    sup.mkdir(exist_ok=True)
+    for sheet in ("1", "2"):
+        make_pdf(tmp_path / f"sheet{sheet}.pdf", ["NAME", f"Sheet {sheet}"])
+        shutil.copy2(tmp_path / f"sheet{sheet}.pdf",
+                     sup / f"1.1.2.0 F10126106-B___DWG{sheet}.pdf")
+
+    ctx = run_repair(out, dry_run=False, log=lambda m: None, jobs=1)
+
+    assert ctx["repair"]["promoted"] == 2
+    live = {Path(p).name.lower() for p in _live_paths(out)
+            if Path(p).name.lower().startswith("f10126106")}
+    assert live == {"f10126106_b___dwg1.pdf", "f10126106_b___dwg2.pdf"}
+    archived = {p.name.lower() for p in sup.glob("*.pdf")}
+    assert "1.1.2.0 f10126106-b___dwg1.pdf" not in archived
+    assert "1.1.2.0 f10126106-b___dwg2.pdf" not in archived
+
+
 def test_repair_keeps_a_correctly_archived_watermarked_loser(tmp_path, make_pdf):
     # Same base, same stem group: an archived duplicate of a live stem is a
     # duplicate-resolution matter, not a promotion. It stays archived.

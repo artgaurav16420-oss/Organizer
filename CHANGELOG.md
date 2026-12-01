@@ -119,6 +119,18 @@ All notable changes to the Fermi PDF organizer are recorded here.
   uncreatable folder to exit 1. The `.txt` and its workbook link are still
   skipped when the tree did not exist at run start, and the log now says
   `Report NOT saved (no output folder at run start)`.
+- **A revision bump supersedes its own sheet, not a sibling.**
+  `_detect_supersede_pairs` kept one "latest organized stem" per base, so a
+  base holding a sheet set (`F10126106_A___DWG1` / `___DWG2`) had a single
+  representative for both sheets. A later `DWG2` revision archived that
+  representative - sometimes the untouched `DWG1` live copy - and a whole set
+  arriving at once had only its first sheet swapped, the rest placed as new
+  PDFs while the tree kept the old sheet. Matching is now keyed on
+  `(base, sheet token)`. An incoming sheet the tree does not hold falls back to
+  the base's highest revision, preferring one no other new sheet has claimed,
+  so a sheeted export still bumps an untokened tree copy and a set arriving
+  over one untokened copy promotes every sheet. A `CHK` against a sheeted base
+  still ranks as unapproved and is archived.
 
 ### Dependencies: PyMuPDF 2.1, and the Tesseract floor moves to 5.5.4
 

@@ -82,6 +82,7 @@ from .graph import (
     planned_paths,
     revision_rank,
     revision_token,
+    sheet_token,
     snap_ref,
     split_superseded,
 )
@@ -751,26 +752,62 @@ def _collect_incremental_candidates(scan_index, output, scan_res=None,
 
 def _detect_supersede_pairs(new_index, old_new, organized, log):
     """Compare new PDFs against organized stems for revision conflicts.
-    Pops older revisions into old_new; returns the (new, old) supersede pairs."""
-    org_latest = {}
+    Pops older revisions into old_new; returns the (new, old) supersede pairs.
+
+    Matching is per sheet: the sheet exception keeps every distinct sheet token
+    of one base live at once, so a base can hold both DWG1 and DWG2. An
+    incoming stem supersedes the organized stem of its own sheet; a sheet the
+    tree does not hold falls back to the base's highest revision, preferring
+    one no other stem has taken, so an incoming sheeted export still bumps an
+    untokened tree copy and a sheet set arriving over one untokened copy still
+    counts every sheet as promoted. Pairing two sheets with the one stem the
+    first already consumed made the second swap hit an empty stem, be placed
+    as a new PDF, and leave its stale sibling live in the tree.
+    """
+    by_sheet = {}
     for s in organized:
-        b = s.split("_")[0]
-        if b not in org_latest or revision_rank(s) > revision_rank(org_latest[b]):
-            org_latest[b] = s
+        key = (s.split("_")[0], sheet_token(s))
+        if key not in by_sheet or revision_rank(s) > revision_rank(by_sheet[key]):
+            by_sheet[key] = s
+    by_base = {}
+    for s in by_sheet.values():
+        by_base.setdefault(s.split("_")[0], []).append(s)
+    for stems in by_base.values():
+        stems.sort(key=lambda s: (-revision_rank(s), s))
+    claimed = set()
     supersede_pairs = []
-    for s in list(new_index):
-        b = s.split("_")[0]
-        if b not in org_latest:
-            continue
-        if revision_rank(s) > revision_rank(org_latest[b]):
-            supersede_pairs.append((s, org_latest[b]))
-            log(f"  {s}: supersedes organized {org_latest[b]} - will replace it in the tree")
-        elif revision_rank(s) < revision_rank(org_latest[b]):
+
+    def _decide(s, o):
+        """Record one stem's decision; True when `o` is superseded by it."""
+        r_new, r_old = revision_rank(s), revision_rank(o)
+        if r_new > r_old:
+            supersede_pairs.append((s, o))
+            log(f"  {s}: supersedes organized {o} - will replace it in the tree")
+            return True
+        if r_new < r_old:
             why = "UNAPPROVED CHK" if is_chk_stem(s) else "older revision"
-            log(f"  {s}: older than organized {org_latest[b]} -> _superseded/ ({why})")
+            log(f"  {s}: older than organized {o} -> _superseded/ ({why})")
             old_new[s] = new_index.pop(s)
         else:
-            log(f"  WARNING: {s} ties with organized {org_latest[b]} - manual review needed")
+            log(f"  WARNING: {s} ties with organized {o} - manual review needed")
+        return False
+
+    pending = list(new_index)
+    # Same-sheet matches first, so a sheet's own old copy is never taken by
+    # another sheet's fallback to the base.
+    for s in pending:
+        o = by_sheet.get((s.split("_")[0], sheet_token(s)))
+        if o is not None and _decide(s, o):
+            claimed.add(o)
+    for s in pending:
+        b = s.split("_")[0]
+        if (b, sheet_token(s)) in by_sheet:
+            continue
+        cands = by_base.get(b, ())
+        o = next((c for c in cands if c not in claimed),
+                 cands[0] if cands else None)
+        if o is not None and _decide(s, o):
+            claimed.add(o)
     return supersede_pairs
 
 

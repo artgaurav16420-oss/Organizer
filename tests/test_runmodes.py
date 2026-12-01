@@ -3370,3 +3370,100 @@ def test_finish_repair_promotions_keeps_the_source_when_unlink_fails(
     assert src.exists()
     assert any("could not remove promoted archive copy" in line
                for line in logged)
+
+
+def test_run_incremental_sheet_set_bump_supersedes_every_sheet(tmp_path, make_pdf):
+    # H3: a revision bump that arrives as a whole sheet set must pair each new
+    # sheet with the SAME sheet in the tree. Pairing every new sheet against one
+    # organized copy archived one sheet and left the others as "no organized
+    # copy", which parked them in _orphans/.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    sheets = [("1", "F10126107", "Child one"), ("2", "F10126108", "Child two")]
+    for sheet, child, child_name in sheets:
+        make_pdf(in_dir / f"F10126106_A___DWG{sheet}.pdf",
+                 ["FERMI PART LIST", f"{child} CHILD PART", "NAME",
+                  f"Sheet {child_name}"])
+        make_pdf(in_dir / f"{child}.pdf", ["NAME", child_name])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    assert sorted(p.name for p in out.rglob("F10126106_A_*.pdf")) == [
+        "F10126106_A___DWG1.pdf", "F10126106_A___DWG2.pdf"]
+
+    for sheet, child, child_name in sheets:
+        make_pdf(in_dir / f"F10126106_B___DWG{sheet}.pdf",
+                 ["FERMI PART LIST", f"{child} CHILD PART", "NAME",
+                  f"Sheet {child_name}"])
+    logged = []
+    run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    live = {p.name for p in out.rglob("F10126106_*.pdf")
+            if p.parent.name != "_superseded"}
+    assert live == {"F10126106_B___DWG1.pdf", "F10126106_B___DWG2.pdf"}
+    archived = {p.name for p in (out / "_superseded").glob("F10126106_*.pdf")}
+    assert archived == {"F10126106_A___DWG1.pdf", "F10126106_A___DWG2.pdf"}
+    assert "2 organized revision(s) superseded in place" in text
+    assert "no organized copy of F10126106" not in text
+
+
+def test_run_incremental_supersede_targets_the_same_sheet(tmp_path, make_pdf):
+    # H3/M5: one sheet's revision bump archives only that sheet. The sibling
+    # sheet is a different drawing, not an old revision of this one, and its
+    # folder (with its child subtree) must not be touched.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126105_A.pdf", ["NAME", "Other root"])
+    make_pdf(in_dir / "F10126106_A___DWG1.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Sheet one"])
+    make_pdf(in_dir / "F10126106_A___DWG2.pdf",
+             ["FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Sheet two"])
+    make_pdf(in_dir / "F10126107.pdf", ["NAME", "Child one"])
+    make_pdf(in_dir / "F10126108.pdf", ["NAME", "Child two"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    sheet_two = out / "F10126106 Sheet two"
+    assert (sheet_two / "F10126106_A___DWG2.pdf").is_file()
+    assert (sheet_two / "F10126108 Child two" / "F10126108.pdf").is_file()
+
+    make_pdf(in_dir / "F10126106_B___DWG2.pdf",
+             ["FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Sheet two"])
+    logged = []
+    run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    assert (out / "F10126106 Sheet one" / "F10126106_A___DWG1.pdf").is_file()
+    assert (sheet_two / "F10126106_B___DWG2.pdf").is_file()
+    assert not (sheet_two / "F10126106_A___DWG2.pdf").exists()
+    assert (sheet_two / "F10126108 Child two" / "F10126108.pdf").is_file()
+    assert sorted(p.name for p in (out / "_superseded").glob("*.pdf")) == \
+        ["F10126106_A___DWG2.pdf"]
+    assert "folder name not normalized" not in text
+
+
+def test_run_incremental_chk_is_archived_against_a_sheeted_live_base(
+        tmp_path, make_pdf):
+    # A CHK for a base whose live copy is a sheet set (no plain stem) still
+    # ranks below the approved sheets: it is archived, never left live, and
+    # never reported as a drawing to fetch.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126106_A___DWG1.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Sheet one"])
+    make_pdf(in_dir / "F10126106_A___DWG2.pdf",
+             ["FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Sheet two"])
+    make_pdf(in_dir / "F10126107.pdf", ["NAME", "Child one"])
+    make_pdf(in_dir / "F10126108.pdf", ["NAME", "Child two"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+
+    make_pdf(in_dir / "F10126106__CHK.pdf", ["NAME", "Unapproved twin"])
+    logged = []
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    assert (out / "_superseded" / "F10126106__CHK.pdf").is_file()
+    assert not [p for p in out.rglob("F10126106__CHK.pdf")
+                if p.parent.name != "_superseded"]
+    assert "UNAPPROVED CHK" in text
+    assert ctx["chk"] == []
