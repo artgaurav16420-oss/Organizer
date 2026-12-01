@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Filesystem scans and side effects (indexing, placement, copies)."""
 import json
 import os

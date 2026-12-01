@@ -78,7 +78,7 @@ def test_refresh_from_run_writes_all_sheets(tmp_path):
     from openpyxl import load_workbook
     wb = load_workbook(xlsx)
     assert wb.sheetnames == ["Dashboard", "Missing", "CHK", "Scanned",
-                             "Watermark", "Orphans", "Superseded", "Roots",
+                             "Watermark", "Orphans", "Superseded", "Roots", "Skipped roots",
                              "USED ON check", "Title block check", "Files",
                              "Run History"]
     assert Path(str(xlsx) + ".history.json").is_file()
@@ -194,6 +194,37 @@ def test_move_children_under_superseding_shared_folder_skips(tmp_path, dry_run):
     text = "\n".join(logged)
     assert "F10126107: folder shared with F10126108.pdf" in text
     assert "skipping move" in text
+
+
+def test_move_children_under_superseding_copy_guard_bounds_dry_run(tmp_path,
+                                                                   monkeypatch):
+    # The MAX_PATH/staging guard must run in dry-run too: the plan must not
+    # promise a copy the real run would refuse for its over-long path.
+    out = tmp_path / "out"
+    s_folder = out / "F10126106 Parent"
+    s_folder.mkdir(parents=True)
+    (s_folder / "F10126106.pdf").write_bytes(b"%PDF")
+    first = out / "F10126107 Child"
+    first.mkdir(parents=True)
+    (first / "F10126107.pdf").write_bytes(b"%PDF")
+    other = out / "Elsewhere"
+    other.mkdir()
+    (other / "F10126107.pdf").write_bytes(b"%PDF")
+
+    organized = {"F10126106": [s_folder / "F10126106.pdf"],
+                 "F10126107": [first / "F10126107.pdf",
+                               other / "F10126107.pdf"]}
+    logged = []
+    monkeypatch.setattr(runmodes, "MAX_PATH", 10)
+    moves, copies = _move_children_under_superseding(
+        ["F10126106"], organized, {"F10126106": ["F10126107"]},
+        {"F10126106", "F10126107"}, out, True, {}, logged.append)
+
+    assert (moves, copies) == (0, 0)
+    text = "\n".join(logged)
+    assert "path too long" in text
+    assert "[DRY-RUN] copy" not in text, (
+        "a dry run must not promise an over-long copy")
 
 
 def test_move_children_under_superseding_oserror(tmp_path):

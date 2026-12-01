@@ -3,7 +3,10 @@ on:
   push:
     # `branches` excludes tag pushes: a `v*` tag is gated by release.yml, which
     # calls this workflow itself, so running it twice would duplicate the suite.
-    branches: ["**"]
+    # `main` only: a push to a same-repo PR branch already runs the suite via
+    # `pull_request`, in a different concurrency group (refs/heads/<branch> vs
+    # refs/pull/N/merge), so `**` ran every PR revision twice.
+    branches: ["main"]
     paths:
       - "**.py"
       - "**.md"
@@ -92,7 +95,9 @@ jobs:
           cache-dependency-path: |
             requirements.lock
             requirements-dev.txt
-      - run: pip install --require-hashes -r requirements.lock
+      # Runtime deps are not installed here: `python -m build` reads static
+      # metadata, and every runtime import happens in the clean venvs below,
+      # which resolve the wheel's own Requires-Dist.
       - run: pip install --require-hashes -r requirements-dev.txt
       # clean build tree first: --no-isolation reuses a stale build/lib and can
       # ship deleted/ghost modules in the wheel.

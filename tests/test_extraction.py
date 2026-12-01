@@ -1841,6 +1841,67 @@ def test_ocr_strip_tokens_cleanup_on_pix_save_failure(monkeypatch, tmp_path, mak
     doc.close()
 
 
+def test_inprocess_ocr_refused_below_the_security_floor(monkeypatch, tmp_path,
+                                                        make_pdf):
+    # get_textpage_ocr runs libtesseract inside this process; unlike the CLI
+    # calls it is not subprocess-bounded, so a Tesseract below the floor must
+    # not be driven on images from an untrusted PDF.
+    pdf = make_pdf(tmp_path / "F10126106.pdf", ["x"])
+    doc = pymupdf.open(pdf)
+    page = doc[0]
+    calls = []
+    monkeypatch.setattr(extraction.OCR, "version", "5.4.1")
+    monkeypatch.setattr(extraction.pymupdf.Page, "get_textpage_ocr",
+                        lambda self, **kw: calls.append(1) or object())
+    issues = []
+    assert extraction.OCR.words_cached(page, issues, "page 1") == []
+    assert calls == [], "in-process OCR ran below the security floor"
+    assert any("in-process OCR skipped" in m and "5.4.1" in m for m in issues)
+    doc.close()
+
+
+def test_inprocess_ocr_refused_for_a_prerelease_of_the_floor(monkeypatch, tmp_path,
+                                                             make_pdf):
+    # "5.5.5-rc1" reduces to the floor's number but may predate its fixes;
+    # the pre-release must not be treated as the release.
+    pdf = make_pdf(tmp_path / "F10126106.pdf", ["x"])
+    doc = pymupdf.open(pdf)
+    page = doc[0]
+    calls = []
+    monkeypatch.setattr(extraction.OCR, "version", "5.5.5-rc1")
+    monkeypatch.setattr(extraction.pymupdf.Page, "get_textpage_ocr",
+                        lambda self, **kw: calls.append(1) or object())
+    issues = []
+    assert extraction.OCR.words_cached(page, issues, "page 1") == []
+    assert calls == [], "a pre-release of the security floor ran in-process OCR"
+    assert any("in-process OCR skipped" in m for m in issues)
+    doc.close()
+
+
+def test_inprocess_ocr_allows_a_dated_release_build(monkeypatch):
+    # Tesseract tags dated builds with a numeric fourth component; that is a
+    # release, not a pre-release of the floor.
+    monkeypatch.setattr(extraction.OCR, "version", "5.5.5.20231201")
+    assert extraction.OCR.inprocess_ocr_allowed() is True
+
+
+def test_inprocess_ocr_runs_at_the_security_floor(monkeypatch, tmp_path,
+                                                  make_pdf):
+    pdf = make_pdf(tmp_path / "F10126106.pdf", ["x"])
+    doc = pymupdf.open(pdf)
+    page = doc[0]
+    calls = []
+    monkeypatch.setattr(extraction.OCR, "version", "5.5.5")
+    monkeypatch.setattr(extraction, "iso_page_scale", lambda w, h: 1.0)
+    monkeypatch.setattr(extraction, "_ocr_render_dpi", lambda p: 100)
+    monkeypatch.setattr(extraction.pymupdf.Page, "get_textpage_ocr",
+                        lambda self, **kw: calls.append(1) or object())
+    monkeypatch.setattr(extraction.pymupdf.Page, "get_text", lambda *a, **k: [])
+    extraction.OCR.words_cached(page)
+    assert calls == [1], "the floor release must still be used in-process"
+    doc.close()
+
+
 def test_words_cached_normalises_ocr_words_to_iso_points(monkeypatch, tmp_path,
                                                         make_pdf):
     # OCR runs at a render dpi that has nothing to do with page points, so the
@@ -2272,3 +2333,107 @@ def test_parts_header_accepts_fermi_before_item_on_one_line(tmp_path):
     entries, _method, _issues = extraction.extract_bom_entries(pdf)
 
     assert ("F10126107", 1, "text-fallback", "CHILD PART") in entries
+
+
+def test_page_one_text_is_parsed_once_per_document(monkeypatch, tmp_path, make_pdf):
+    # survey_task reads page 1 through USED ON, NAME, title block, watermark
+    # and the scanned test. Each used to re-parse it (PyMuPDF caches nothing),
+    # so a per-document memo must collapse them to one parse.
+    lines = ["USED ON F10126100", "NAME TEST PART",
+             "DRAWING NUMBER F10126106", "REV A",
+             "MATERIAL ALUMINIUM 6061 T6 PLATE",
+             "SCALE 1:1 SHEET 1 OF 1 GENERAL ARRANGEMENT"]
+    pdf = make_pdf(tmp_path / "F10126106.pdf", lines)
+    doc = pymupdf.open(pdf)
+    calls = []
+    real = extraction.pymupdf.Page.get_text
+
+    def counting(self, *a, **k):
+        calls.append(self.number)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(extraction.pymupdf.Page, "get_text", counting)
+    extraction.extract_used_on(doc)
+    extraction.extract_drawing_name(doc)
+    extraction._doc_is_scanned(doc)
+    extraction.detect_watermark(doc, [])
+    assert calls.count(0) == 1, f"page 1 parsed {calls.count(0)} times"
+    doc.close()
+
+
+def test_parts_header_scan_stops_at_the_first_header(monkeypatch):
+    # _doc_has_parts_header used to build every page's text before testing any
+    # of them, so its early return never fired and a 200-page PDF paid 200
+    # parses (then 200 more in extract_bom_from_text). Streaming stops at page 1.
+    doc = pymupdf.open()
+    for i in range(3):
+        page = doc.new_page()
+        if i == 0:
+            page.insert_text((72, 72), "PARTS LIST", fontsize=11)
+    calls = []
+    real = extraction.pymupdf.Page.get_text
+
+    def counting(self, *a, **k):
+        calls.append(self.number)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(extraction.pymupdf.Page, "get_text", counting)
+    assert extraction._doc_has_parts_header(doc) is True
+    assert calls == [0], f"scanned pages {calls} after finding the header"
+    doc.close()
+
+
+def test_words_by_row_clusters_by_tolerance():
+    # _words_by_row is a bisect over sorted row keys now; the clustering rule
+    # (tolerance 3 points) must not change with the data structure.
+    words = [
+        (0.0, 100.0, 0, 0, "ITEM"),
+        (10.0, 100.4, 0, 0, "FERMI"),
+        (20.0, 101.0, 0, 0, "1"),
+        (0.0, 130.0, 0, 0, "ITEM"),
+        (10.0, 129.5, 0, 0, "FERMI"),
+        (0.0, 160.0, 0, 0, "ITEM"),
+    ]
+    rows = extraction._words_by_row(words)
+    assert len(rows) == 3
+    assert [w for _, w in sorted(rows[100.0])] == ["ITEM", "FERMI", "1"]
+    assert [w for _, w in sorted(rows[130.0])] == ["ITEM", "FERMI"]
+    assert [w for _, w in sorted(rows[160.0])] == ["ITEM"]
+
+
+def test_words_by_row_joins_the_nearest_row_when_two_are_close():
+    # Keys settle exactly 3 points apart at their closest (a word 3 away
+    # starts its own bucket), so a word between two keys is the ambiguous
+    # case: it joins the nearer key, ties to the lower, where the former
+    # linear scan took whichever bucket it met first.
+    words = [
+        (0.0, 103.0, 0, 0, "LOW"),
+        (0.0, 100.0, 0, 0, "HIGH"),
+        (10.0, 101.5, 0, 0, "MID"),
+        (10.0, 102.0, 0, 0, "NEAR"),
+    ]
+    rows = extraction._words_by_row(words)
+    assert sorted(w for _, w in rows[100.0]) == ["HIGH", "MID"]
+    assert sorted(w for _, w in rows[103.0]) == ["LOW", "NEAR"]
+
+
+def test_bom_scan_parses_each_page_once(monkeypatch):
+    # The header probe and extract_bom_from_text used to each call get_text on
+    # every page; the shared memo makes the second read free.
+    doc = pymupdf.open()
+    for i in range(2):
+        page = doc.new_page()
+        page.insert_text((72, 72), "PARTS LIST" if i == 0 else "ITEM FERMI #",
+                         fontsize=11)
+    calls = []
+    real = extraction.pymupdf.Page.get_text
+
+    def counting(self, *a, **k):
+        if not a and not k:  # plain get_text(); "words"/"dict" are other modes
+            calls.append(self.number)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(extraction.pymupdf.Page, "get_text", counting)
+    extraction.extract_bom_from_text(doc)
+    assert calls == [0, 1], f"each page parsed once, got {calls}"
+    doc.close()

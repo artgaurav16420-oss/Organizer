@@ -4,6 +4,61 @@ All notable changes to the Fermi PDF organizer are recorded here.
 
 ## Unreleased
 
+### Fix: codebase review, max-effort pass
+
+- **The weekly OSV sweep fails closed.** A failed advisory query used to be
+  caught, warned and turned into an empty list, so an OSV outage reported a
+  clean sweep of 14 locked distributions. Each failure now marks that pin
+  unqueried, the sweep continues, and the job exits 1 naming the unqueried
+  distributions and why. The vendored MuPDF/Brotli gap it cannot query is
+  recorded in `THIRD_PARTY_NOTICES.md` (new section), and the PyMuPDF bump
+  issue no longer scripts the pre-2.0 migration.
+- **In-process OCR refuses a Tesseract below the floor.** The startup
+  warning is still warn-only for the subprocess OCR calls, but the in-process
+  `get_textpage_ocr` call (crafted page images reach libtesseract inside the
+  organizer process) now returns no OCR words and logs the reason when the
+  detected build is older than 5.5.5. `OCR_SECURITY_FLOOR` in `config.py`
+  is the single source; an unparsable version still allows the call. A
+  pre-release of the floor (`5.5.5-rc1`) is treated as below it, while a
+  dated numeric build (`5.5.5.20231201`) passes.
+- **Report and workbook writes are atomic.** `_write_report` and the
+  workbook save open a short PID-named sibling with `O_CREAT|O_EXCL` and
+  `os.replace` it into place, so a symlink or hardlink pre-planted at the
+  final name is replaced and one planted at the temporary name is unlinked
+  (never followed). A stale sibling left by a hard-killed run is replaced
+  instead of failing the write, the file lands 0o666 like `write_text` did,
+  and a failed `fdopen` closes the descriptor.
+- **Extraction parses page 1 once.** A per-document text memo serves the
+  seven call sites that each asked MuPDF for page 1, and the parts-header
+  probe streams pages instead of holding every page's text at once.
+  `_words_by_row` clusters with bisect instead of a linear scan.
+- **The long scan phase reports progress.** Every tenth of the batch (only
+  from 200 PDFs up) logs `scanned N/M PDFs in Xs`, keeping the dry-run log
+  for small folders byte-identical. Pool results are consumed as they
+  complete, so a slow early PDF no longer blocks the progress tick.
+- **Dry-run summaries no longer say "copies written".** The summary line is
+  `PDF copies planned:` under `--dry-run` and `PDF copies written:`
+  otherwise.
+- **The workbook grows a Skipped roots sheet.** Over-cap roots now have
+  their own sheet (root, name, planned copies), linked rows, and the
+  Dashboard "Placement refused" card links to it. The missing-parts list is
+  ordered by part number, and status pills no longer decorate non-status
+  columns.
+- **CLI:** usage text names `organize_fermi_pdfs.py`, `~/...` paths expand,
+  Ctrl-C exits 130 with `Interrupted.` instead of a traceback, and the
+  positional help mentions the `--repair` meaning.
+- **Docs:** `SECURITY.md` names the shipped 2.2 pin, the README `--incremental`
+  and recovery text say a live folder is renamed back to the plan (and that
+  the zero-count exit still retires a just-archived `_orphans/` copy),
+  `--jobs` documents the 256 ceiling, the 80,000-path planning bound is in
+  Known limits, `[excel]` installs and the org-cache dotfile are documented,
+  and ADR 0004's status records the 2.2 amendment. `AGENTS.md` records the
+  `retire_adopted_orphans` exception and the new sheet.
+- **CI:** the push trigger runs on `main` only (a PR branch ran the suite
+  twice in separate concurrency groups), the packaging job installs the dev
+  lock only, the cve-watch job id is `dependency-watch`, and
+  `tests/test_workflows.py` pins `--cov-fail-under=87` with its three
+  `--cov=` flags so the ratchet cannot vanish silently.
 ### Dependencies: PyMuPDF 2.2
 
 - **`pymupdf==2.2`** (`requirements.txt`, `pyproject.toml`, and a regenerated

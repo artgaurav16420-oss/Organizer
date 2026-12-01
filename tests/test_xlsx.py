@@ -1,5 +1,6 @@
 """Workbook builder + history sidecar tests."""
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -155,7 +156,7 @@ def test_build_workbook_creates_expected_sheets(tmp_path):
     from openpyxl import load_workbook
     wb = load_workbook(path)
     assert wb.sheetnames == ["Dashboard", "Missing", "CHK", "Scanned",
-                             "Watermark", "Orphans", "Superseded", "Roots",
+                             "Watermark", "Orphans", "Superseded", "Roots", "Skipped roots",
                              "USED ON check", "Title block check", "Files",
                              "Run History"]
     history = json.loads(Path(str(path) + ".history.json").read_text(encoding="utf-8"))
@@ -873,13 +874,16 @@ def test_formula_injection_extended_prefixes(tmp_path):
     fx.build_workbook(path, ctx)
     wb = load_workbook(path)
     ws = wb["Missing"]
-    for row_idx, p in enumerate(prefixes, start=2):
-        cell = ws.cell(row=row_idx, column=1)
-        assert cell.data_type == "s"
+    # Rows are sorted by the missing part now, so match by value, not by the
+    # order the fixture listed them in.
+    values = [ws.cell(row=r, column=1).value for r in range(2, 2 + len(prefixes))]
+    for p in prefixes:
         if p == "\r":
-            assert cell.value in ("\revil_payload", "\nevil_payload")
+            assert any(v in ("\revil_payload", "\nevil_payload") for v in values)
         else:
-            assert cell.value == f"{p}evil_payload"
+            assert f"{p}evil_payload" in values
+    for r in range(2, 2 + len(prefixes)):
+        assert ws.cell(row=r, column=1).data_type == "s"
 
 
 def test_link_target_length_guard():
@@ -1273,3 +1277,174 @@ def test_dashboard_report_note_links_the_txt_when_it_resolves(tmp_path):
     # file:/// URI percent-encodes spaces and crosses Excel's 255-char limit on
     # a deep output path, which is where the note is most needed.
     assert note.hyperlink.target == "organize_fermi_report.txt"
+
+
+def test_skipped_roots_sheet_lists_them_and_dashboard_links_it(tmp_path):
+    # ctx['skipped_roots'] was read only for the refused count, so the highest
+    # severity dashboard row named a number with nothing behind it and the
+    # roots lived only in the .txt. The sheet lists them and the row links.
+    out = tmp_path / "out"
+    (out / "F10126106 Assembly").mkdir(parents=True)
+    (out / "F10126106 Assembly" / "F10126106.pdf").write_bytes(b"%PDF")
+    path = tmp_path / "organize_fermi_report.xlsx"
+    ctx = {
+        "output": str(out),
+        "run_mode": "EXECUTE",
+        "run_time": "2026-09-30T12:00:00",
+        "counters": {"scanned": 1, "roots": 0, "copies": 0,
+                     "cycles": 0, "warnings": 0},
+        "missing": [], "chk": [], "orphans": [], "roots": [], "mismatches": [],
+        "report_txt": "", "names": {},
+        "placement_refused": True,
+        "skipped_roots": [("F10126106", 2)],
+    }
+
+    fx.build_workbook(path, ctx)
+
+    from openpyxl import load_workbook
+    wb = load_workbook(path)
+    ws = wb["Skipped roots"]
+    assert ws["A2"].value == "F10126106"
+    assert ws["C2"].value == 2
+    assert ws["A2"].hyperlink is not None, "a skipped root in the tree must link"
+    dash = wb["Dashboard"]
+    target = None
+    for row in dash.iter_rows():
+        for cell in row:
+            if cell.value == "Placement refused":
+                go = dash.cell(row=cell.row, column=14)
+                # An in-workbook link carries its target in .location, not .target.
+                target = go.hyperlink.location if go.hyperlink else None
+    assert target == "'Skipped roots'!A1"
+
+
+def test_build_workbook_does_not_follow_a_preplanted_link(tmp_path):
+    # wb.save(path) writes through whatever sits at the final name; a hardlink
+    # pre-planted in a shared output folder gets truncated and rewritten.
+    out = tmp_path / "out"
+    out.mkdir()
+    victim = tmp_path / "victim.xlsx"
+    victim.write_bytes(b"keep me\n")
+    path = tmp_path / "organize_fermi_report.xlsx"
+    try:
+        os.link(victim, path)
+    except OSError:
+        pytest.skip("hardlinks unavailable on this filesystem")
+    ctx = {
+        "output": str(out),
+        "run_mode": "DRY-RUN",
+        "run_time": "2026-09-30T12:00:00",
+        "counters": {"scanned": 0, "roots": 0, "copies": 0,
+                     "cycles": 0, "warnings": 0},
+        "missing": [], "chk": [], "orphans": [], "roots": [], "mismatches": [],
+        "report_txt": "", "names": {},
+    }
+
+    fx.build_workbook(path, ctx)
+
+    assert victim.read_bytes() == b"keep me\n"
+    assert path.read_bytes()[:2] == b"PK"
+    assert path.stat().st_nlink == 1
+
+
+def test_build_workbook_replaces_a_preplanted_tmp_link(tmp_path):
+    # A link planted at the temporary name is unlinked (the link itself,
+    # never its target, since unlink does not follow) and the workbook is
+    # then created fresh there, so the save neither follows nor fails on it.
+    out = tmp_path / "out"
+    out.mkdir()
+    victim = tmp_path / "victim.xlsx"
+    victim.write_bytes(b"keep me\n")
+    path = tmp_path / "organize_fermi_report.xlsx"
+    tmp = path.with_name(f"{path.name}.~{os.getpid()}")
+    try:
+        os.link(victim, tmp)
+    except OSError:
+        pytest.skip("hardlinks unavailable on this filesystem")
+    ctx = {
+        "output": str(out),
+        "run_mode": "DRY-RUN",
+        "run_time": "2026-09-30T12:00:00",
+        "counters": {"scanned": 0, "roots": 0, "copies": 0,
+                     "cycles": 0, "warnings": 0},
+        "missing": [], "chk": [], "orphans": [], "roots": [], "mismatches": [],
+        "report_txt": "", "names": {},
+    }
+
+    fx.build_workbook(path, ctx)
+
+    assert victim.read_bytes() == b"keep me\n"
+    assert path.read_bytes()[:2] == b"PK"
+    assert path.stat().st_nlink == 1
+
+
+def test_build_workbook_replaces_a_stale_sibling(tmp_path):
+    # A hard-killed run leaves the PID-named sibling behind; a later run that
+    # reuses the PID must still save, not degrade to "not updated".
+    out = tmp_path / "out"
+    out.mkdir()
+    path = tmp_path / "organize_fermi_report.xlsx"
+    tmp = path.with_name(f"{path.name}.~{os.getpid()}")
+    tmp.write_bytes(b"partial")
+    ctx = {
+        "output": str(out),
+        "run_mode": "DRY-RUN",
+        "run_time": "2026-09-30T12:00:00",
+        "counters": {"scanned": 0, "roots": 0, "copies": 0,
+                     "cycles": 0, "warnings": 0},
+        "missing": [], "chk": [], "orphans": [], "roots": [], "mismatches": [],
+        "report_txt": "", "names": {},
+    }
+
+    fx.build_workbook(path, ctx)
+
+    assert path.read_bytes()[:2] == b"PK"
+    assert not tmp.exists()
+
+
+def test_build_workbook_is_not_executable(tmp_path):
+    # os.open defaults to 0o777; a data file opened through it must still land
+    # 0o666 & ~umask like wb.save(path) did, not gain the execute bit.
+    if os.name == "nt":
+        pytest.skip("POSIX permission bits")
+    out = tmp_path / "out"
+    out.mkdir()
+    path = tmp_path / "organize_fermi_report.xlsx"
+    ctx = {
+        "output": str(out),
+        "run_mode": "DRY-RUN",
+        "run_time": "2026-09-30T12:00:00",
+        "counters": {"scanned": 0, "roots": 0, "copies": 0,
+                     "cycles": 0, "warnings": 0},
+        "missing": [], "chk": [], "orphans": [], "roots": [], "mismatches": [],
+        "report_txt": "", "names": {},
+    }
+    fx.build_workbook(path, ctx)
+    assert path.stat().st_mode & 0o111 == 0
+
+
+def test_build_workbook_closes_the_fd_when_fdopen_fails(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    out.mkdir()
+    path = tmp_path / "organize_fermi_report.xlsx"
+    captured = []
+
+    def boom(fd, *a, **k):
+        captured.append(fd)
+        raise OSError("fdopen failed")
+
+    monkeypatch.setattr(os, "fdopen", boom)
+    ctx = {
+        "output": str(out),
+        "run_mode": "DRY-RUN",
+        "run_time": "2026-09-30T12:00:00",
+        "counters": {"scanned": 0, "roots": 0, "copies": 0,
+                     "cycles": 0, "warnings": 0},
+        "missing": [], "chk": [], "orphans": [], "roots": [], "mismatches": [],
+        "report_txt": "", "names": {},
+    }
+    with pytest.raises(OSError):
+        fx.build_workbook(path, ctx)
+    assert not [p for p in tmp_path.iterdir() if ".~" in p.name]
+    with pytest.raises(OSError):
+        os.fstat(captured[0])  # closed: an open fd would still stat

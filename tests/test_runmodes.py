@@ -234,7 +234,9 @@ def test_run_full_dry_run_plans_without_copying(tmp_path, make_pdf):
     assert "_orphans" in text
     assert "Would store 1 orphan(s) in _orphans/" in text
     assert "  F10126106 [Test Parent]" in text
-    assert re.search(r"PDF copies written:\s+3", text)
+    # A dry run wrote nothing, so the summary says what it planned. Match the
+    # full line: "PDF copies planned: 3" as a prefix also matches "30".
+    assert "  PDF copies planned:  3" in text
     assert not out.exists() or not list(out.rglob("*.pdf"))
 
 
@@ -3374,7 +3376,7 @@ def test_finish_repair_promotions_keeps_the_source_when_unlink_fails(
     monkeypatch.setattr(Path, "unlink", fake_unlink)
     logged = []
     removed = runmodes._finish_repair_promotions(
-        {stem: [live]}, {stem: src}, {stem}, tmp_path, False, logged.append)
+        {stem: [live]}, {stem: src}, {stem}, False, logged.append)
 
     assert removed == 0
     assert src.exists()

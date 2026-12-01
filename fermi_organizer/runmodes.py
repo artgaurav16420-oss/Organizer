@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Full, incremental and repair organization runs."""
 import hashlib
 import json
@@ -16,6 +15,7 @@ from .config import (
     MAX_PATH,
     MAX_PLANNED_COPIES,
     PLAN_PLACEMENT_FACTOR,
+    PROGRESS_MIN,
     TB_NUM_VAL_RE,
     TREE_MAX_DEPTH,
     PlacementPlanTooLarge,
@@ -42,7 +42,6 @@ from .fsops import (
     _has_linked_ancestor,
     _islink,
     live_source,
-    path_units,
     refuse_linked_target,
     _native,
     _native_tree,
@@ -69,10 +68,10 @@ from .fsops import (
     remove_empty_dirs,
     resolve_archive_target,
     retire_adopted_orphans,
-    scan_output_tree,
     sweep_stale_claims,
     sweep_supersede_staging,
 )
+from .treescan import path_units, scan_output_tree
 from .graph import (
     StemIndex,
     _edit1,
@@ -597,8 +596,22 @@ def _scan_boms(items, jobs, log, require_desc):
     # survey_task opens each PDF once; BOM, USED ON, name, etc. all come from
     # that single pass. The USED ON figures are stashed for the (non-reopening)
     # second section below.
+    # The scan is the longest phase and prints nothing until it ends, so a big
+    # batch looks frozen and an operator kills a live run. Report ~10 lines
+    # over the batch, and only past PROGRESS_MIN so the small-batch log that
+    # test_golden_log pins stays byte-identical.
+    total = len(items)
+    started = time.monotonic()
+    step = max(1, total // 10)
+
+    def _progress(done, count):
+        if done == count or done % step == 0:
+            log(f"  scanned {done}/{count} PDFs in "
+                f"{time.monotonic() - started:.0f}s")
+
     results = run_parallel(survey_task, [str(p) for _, p in items],
-                           jobs, OCR.enabled)
+                           jobs, OCR.enabled,
+                           progress=_progress if total >= PROGRESS_MIN else None)
     for (stem, pdf), res in zip(items, results, strict=True):
         if res[0] == "error":
             log(f"  {stem}: ERROR reading PDF: {res[1]}")
@@ -624,7 +637,7 @@ def _scan_boms(items, jobs, log, require_desc):
         used_on_of, used_names, bom_votes
 
 
-def _scan_used_on(items, jobs, header, log, used_on_cache=None, names_cache=None):
+def _scan_used_on(items, header, log, used_on_cache=None, names_cache=None):
     """Report the USED ON + NAME figures already collected by survey_task.
 
     Logs the header, one line per PDF, then a blank line. Returns
@@ -939,9 +952,12 @@ def _org_results_cached(org_items, jobs, output, write_cache, log):
 
     A delta run re-reads the organized tree so every reported decision is
     whole-tree, but a tree copy's extraction depends only on its bytes: an
-    unchanged (stem, size, mtime) costs a stat here instead of a PyMuPDF open
-    plus OCR. Misses (new, changed, unreadable, extraction error) are extracted
-    and stored; errors are not stored, so the next run retries them.
+    unchanged key (size, mtime_ns, ctime_ns - see _org_cache_key) costs a stat
+    here instead of a PyMuPDF open plus OCR. ctime is in the key on purpose: a
+    restore that preserves mtime still changes it, and keying on (size, mtime)
+    replayed a stale extraction (commit 62f575b). Misses (new, changed,
+    unreadable, extraction error) are extracted and stored; errors are not
+    stored, so the next run retries them.
     """
     cached = _org_cache_load(output, log) if output is not None else {}
     results = [None] * len(org_items)
@@ -1217,6 +1233,29 @@ def _move_children_under_superseding(swapped, organized, org_boms, org_stems,
                     # every claimant keeps its own copy.
                     claimed.add(c)
                     plan_copies = sum(1 for _ in child_folder.rglob("*.pdf"))
+                    # The staging sibling is longer than the final name, so
+                    # both are measured first. Without this a subtree past
+                    # MAX_PATH fails inside copytree and is reported only as a
+                    # generic "copy failed", while the dry run would still
+                    # promise the copy - hence the guard sits above the
+                    # dry-run split. _copy_org_child_tree applies the same
+                    # bound to a source it has already resolved.
+                    longest = longest_dest_path(target_path, child_folder)
+                    staging_name = (f"{target_path.name}"
+                                    f".copy_tmp.{os.getpid()}")
+                    if longest is None:
+                        log(f"  WARNING: {c}: cannot measure the source "
+                            f"folder, skipping copy (manual review): "
+                            f"{target_path.relative_to(output)}")
+                        continue
+                    staged_len = (path_units(longest)
+                                  + path_units(staging_name)
+                                  - path_units(target_path.name))
+                    if staged_len > MAX_PATH or path_units(longest) > MAX_PATH:
+                        log(f"  WARNING: path too long "
+                            f"({max(staged_len, path_units(longest))} chars), "
+                            f"skipping: {longest}")
+                        continue
                     if dry_run:
                         log(f"  [DRY-RUN] copy {child_folder.relative_to(output)} -> "
                             f"{target_path.relative_to(output)}")
@@ -1228,8 +1267,7 @@ def _move_children_under_superseding(swapped, organized, org_boms, org_stems,
                         # os.replace fails if another process created the target
                         # after the existence check (deleting theirs would be
                         # data loss).
-                        staging = target_path.with_name(
-                            f"{target_path.name}.copy_tmp.{os.getpid()}")
+                        staging = target_path.with_name(staging_name)
                         try:
                             shutil.copytree(str(child_folder), str(staging),
                                             symlinks=True)
@@ -2041,9 +2079,9 @@ def _full_build_edges(bom_of, index, bom_names, log):
     return children, parents, unmatched
 
 
-def _full_scan_used_on(index, jobs, log, used_on_of=None, names_of=None):
+def _full_scan_used_on(index, log, used_on_of=None, names_of=None):
     """USED ON + NAME scan + OCR snap (missing-NAME log follows the BOM fallback)."""
-    used_on_of, names_of = _scan_used_on(sorted(index.items()), jobs,
+    used_on_of, names_of = _scan_used_on(sorted(index.items()),
                                          "--- Scanning USED ON fields ---", log,
                                          used_on_cache=used_on_of,
                                          names_cache=names_of)
@@ -2157,12 +2195,22 @@ def _build_run_context(*, counters, missing, chk, orphans, roots,
     }
 
 
+def _copies_line(total_copies, dry_run, gap="  "):
+    """Summary line for copies; a dry run wrote nothing, so say "planned".
+
+    "planned" and "written" are both seven characters, so the column keeps
+    its width either way.
+    """
+    verb = "planned" if dry_run else "written"
+    return f"  PDF copies {verb}:{gap}{total_copies}"
+
+
 def _full_finalize(roots, children, index, orphans, removed, total_copies,
                     warning_count, unmatched, chk_stems, used_on_of, used_mism,
                     used_on_bugs, tb_mismatches, watermarks, names_of,
                     bom_names, log, refused=False, skipped=(),
                     placed_roots=None, unplaced_stems=(),
-                    orphans_parked=None) -> RunContext:
+                    orphans_parked=None, dry_run=False) -> RunContext:
     """Unplaced log + summary + structured RunContext for the workbook."""
     # An orphan counts as placed only once it has a parked copy. Subtracting
     # every classified orphan hid the ones a refused or failed park left
@@ -2189,7 +2237,7 @@ def _full_finalize(roots, children, index, orphans, removed, total_copies,
         f"  Root assemblies:     {len(placed_roots)}",
         f"  BOM edges kept:      {sum(len(v) for v in children.values())}",
         f"  Cycles broken:       {len(removed)}",
-        f"  PDF copies written:  {total_copies}",
+        _copies_line(total_copies, dry_run),
     ]
     if skipped:
         summary.append(f"  Roots skipped (oversized): {len(skipped)}")
@@ -2272,7 +2320,7 @@ def _run_full_inner(folder, output, dry_run, log, jobs=0, rekey=False,
     if chk_stems:
         _log_chk_block(chk_stems, log)
 
-    used_on_of, names_of = _full_scan_used_on(index, jobs, log,
+    used_on_of, names_of = _full_scan_used_on(index, log,
                                             used_on_of=_used_on_of,
                                             names_of=_used_names)
     # A drawing's own NAME is authoritative only when a text layer carried it:
@@ -2296,7 +2344,7 @@ def _run_full_inner(folder, output, dry_run, log, jobs=0, rekey=False,
                           watermarks, names_of, bom_names, log,
                           refused=refused, skipped=skipped,
                           placed_roots=placed, unplaced_stems=unplaced,
-                          orphans_parked=orphans_parked)
+                          orphans_parked=orphans_parked, dry_run=dry_run)
 
 
 def _incremental_prepare(folder, output, dry_run, log):
@@ -2523,15 +2571,15 @@ def sweep_stale_repair_staging(log, max_age_secs=24 * 3600):
         log(f"  Removed abandoned repair staging dir (left by a killed run): {path}")
 
 
-def _finish_repair_promotions(organized, archived, staged_stems, output,
+def _finish_repair_promotions(organized, archived, staged_stems,
                               dry_run, log, lock=None):
     """Delete promoted archive sources whose live copy is verified.
 
     A promotion copies the archived drawing into the tree and leaves the
     archive file in place; once the live copy is byte-identical the archive
     original is a duplicate of a live revision, so it goes. A missing or
-    differing live copy keeps it - nothing is ever lost. `live_index` must be
-    a post-reconcile scan: an index taken before a rename points at a path that
+    differing live copy keeps it - nothing is ever lost. `organized` must be a
+    post-reconcile scan: an index taken before a rename points at a path that
     no longer exists. This is a delete, so the lock is re-checked first.
     Returns the number removed.
     """
@@ -2624,7 +2672,7 @@ def _incremental_no_new_ctx(organized, chk_stems, output, total_copies,
         "  New graph roots:      0",
         "  BOM edges kept:       0",
         "  Cycles broken:        0",
-        f"  PDF copies written:   {total_copies}",
+        _copies_line(total_copies, dry_run, gap="   "),
         "  Root folders moved:   0",
     ], log)
     return {
@@ -2744,7 +2792,7 @@ def _incremental_scan_new_used_on(new_index, jobs, all_stems, log,
                                   cached_used_on=None, cached_names=None):
     """USED ON + NAME scan for new PDFs + OCR snap."""
     new_used_on, new_names = _scan_used_on(
-        sorted(new_index.items()), jobs,
+        sorted(new_index.items()),
         "--- Scanning USED ON fields (new PDFs) ---", log,
         used_on_cache=cached_used_on, names_cache=cached_names)
     _snap_used_on(new_used_on, all_stems, log)
@@ -2815,7 +2863,7 @@ def _incremental_supersede(supersede_pairs, organized, org_boms, org_used_on,
     return moved_dirs, total_moves, total_copies, all_stems, swapped_old
 
 
-def _incremental_graph(new_boms, org_boms, new_used_on, org_used_on,
+def _incremental_graph(new_boms, org_boms,
                        all_stems, new_stems, org_stems, log,
                        *, merged_children, merged_used_on, merged_names):
     """Graph edges + USED ON cross-checks + cycles + relationship notes.
@@ -3067,7 +3115,7 @@ def _incremental_finalize(stored_orphans, output, dry_run, log, scanned_new,
             f"  Candidates examined:  {scanned_new}",
             f"  Tree folders:         {len(organized)}",
             f"  Root assemblies:     {len(new_roots)}",
-            f"  PDF copies written:   {total_copies}",
+            _copies_line(total_copies, dry_run, gap="   "),
             f"  Root folders moved:   {total_moves}",
         ]
     else:
@@ -3078,7 +3126,7 @@ def _incremental_finalize(stored_orphans, output, dry_run, log, scanned_new,
             f"  Root assemblies:     {len(new_roots)}",
             f"  BOM edges kept:       {sum(len(v) for v in new_children.values())}",
             f"  Cycles broken:        {len(removed)}",
-            f"  PDF copies written:   {total_copies}",
+            _copies_line(total_copies, dry_run, gap="   "),
             f"  Root folders moved:   {total_moves}",
         ]
     if skipped:
@@ -3362,7 +3410,7 @@ def _run_delta_inner(folder, output, dry_run, log, jobs=0, rekey=False,
 
     new_children, new_parents, org_parents_of, org_children_of, used_on_bugs, \
         incr_mism, removed = _incremental_graph(
-            new_boms, org_boms, new_used_on, org_used_on,
+            new_boms, org_boms,
             all_stems, new_stems, org_stems, log,
             merged_children=merged_children, merged_used_on=merged_used_on,
             merged_names=merged_names)
@@ -3529,7 +3577,7 @@ def _run_delta_inner(folder, output, dry_run, log, jobs=0, rekey=False,
         if repair_meta is not None:
             repair_counts["promoted_archive_cleaned"] = _finish_repair_promotions(
                 live_index, repair_meta["archived"], promoted_stems,
-                output, dry_run, log, lock=lock)
+                dry_run, log, lock=lock)
         # The tree changed after placement: finalize must see it as it is now,
         # so do not hand it the pre-reconcile scan.
         reused_scan_res = None

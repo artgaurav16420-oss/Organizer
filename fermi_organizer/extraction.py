@@ -1,5 +1,5 @@
-#!/usr/bin/env python3
 """Content extraction: BOM tables/text, USED ON, NAME, OCR fallback."""
+import bisect
 import itertools
 import multiprocessing
 import os
@@ -72,6 +72,7 @@ from .config import (
     OCR_ROW_STRIP_DY_BOTTOM,
     OCR_ROW_STRIP_DY_TOP,
     OCR_ROW_TOL,
+    OCR_SECURITY_FLOOR,
     OCR_STRIP_ZOOM,
     OCR_USED_ON_DX_LEFT,
     OCR_USED_ON_DX_RIGHT,
@@ -364,6 +365,32 @@ class _OcrContext:
         _memo_put(self.page_scale, key, scale)
         return scale
 
+    def inprocess_ocr_allowed(self):
+        """False when Tesseract is below the security floor.
+
+        `get_textpage_ocr` runs libtesseract inside this process on page
+        images rendered from an untrusted PDF. The CLI invocations are
+        subprocess-bounded, but this call is not, so a published
+        image-triggered advisory below the floor is a real in-process risk.
+        An unparsed version keeps the old behaviour (attempt the call): the
+        startup warning already reports it as unknown. A pre-release of the
+        floor ("5.5.5-rc1", "5.5.5beta") carries the floor's number without
+        necessarily carrying its fixes, so it is treated as below the floor.
+        A numeric-only suffix (a dated build such as "5.5.5.20231201") is a
+        release build and passes.
+        """
+        parts = re.findall(r"\d+", self.version or "")[:3]
+        if len(parts) < 3:
+            return True
+        parsed = tuple(int(x) for x in parts)
+        if parsed > OCR_SECURITY_FLOOR:
+            return True
+        if parsed < OCR_SECURITY_FLOOR:
+            return False
+        match = re.search(r"\d+(?:\.\d+){2}", self.version or "")
+        suffix = (self.version or "")[match.end():] if match else ""
+        return not re.search(r"[A-Za-z]", suffix)
+
     def words_cached(self, page, issues=None, page_label=""):
         """OCR words for a page, memoized per (document, page) in this run.
 
@@ -374,6 +401,14 @@ class _OcrContext:
         if key in self.words_memo:
             self.words_memo.move_to_end(key)
             return self.words_memo[key]
+        if not self.inprocess_ocr_allowed():
+            if issues is not None:
+                issues.append(
+                    f"{page_label}: in-process OCR skipped: tesseract "
+                    f"{self.version} is below the {'.'.join(map(str, OCR_SECURITY_FLOOR))} "
+                    "security floor (see THIRD_PARTY_NOTICES.md)")
+            _memo_put(self.words_memo, key, [])
+            return []
         words = []
         try:
             scale = iso_page_scale(page.rect.width, page.rect.height)
@@ -1539,24 +1574,67 @@ def _doc_has_parts_header(doc):
     often emits one label per line). Gates the line-based BOM fallback (see
     extract_bom_from_text): without a header anywhere, F-numbered text lines
     are notes/title-block content. Table and positional parsers carry their
-    own structural gates and are unaffected."""
+    own structural gates and are unaffected.
+
+    Pages are scanned one at a time and the search stops at the first header:
+    building every page's text first defeated the early return and held the
+    whole document's text resident (MAX_PDF_PAGES=200). One visible change
+    follows from that stopping point: a damaged page that raises after an
+    earlier page already showed the header now counts as having one, where the
+    build-everything form discarded a header it had already read. The earlier
+    answer was the bug, so the header is authoritative.
+    """
     try:
-        texts = [page.get_text() for page in doc]
+        for page in doc:
+            if _text_has_parts_header(_page_text(page)):
+                return True
     except (RuntimeError, ValueError):
         return False
-    for text in texts:
-        lines = [raw.strip() for raw in text.splitlines()]
-        for i, line in enumerate(lines):
-            if (PARTS_HEADER_RE.match(line)
-                    or (PARTS_HEADER_ITEM_RE.search(line)
-                        and PARTS_HEADER_FERMI_RE.search(line))):
-                return True
-            if ITEM_RE.match(line):
-                for dy in (-2, -1, 1, 2):
-                    j = i + dy
-                    if 0 <= j < len(lines) and FERMI_HEADER_RE.match(lines[j]):
-                        return True
     return False
+
+
+def _text_has_parts_header(text):
+    """True when one page's text carries a parts-list header."""
+    lines = [raw.strip() for raw in text.splitlines()]
+    for i, line in enumerate(lines):
+        if (PARTS_HEADER_RE.match(line)
+                or (PARTS_HEADER_ITEM_RE.search(line)
+                    and PARTS_HEADER_FERMI_RE.search(line))):
+            return True
+        if ITEM_RE.match(line):
+            for dy in (-2, -1, 1, 2):
+                j = i + dy
+                if 0 <= j < len(lines) and FERMI_HEADER_RE.match(lines[j]):
+                    return True
+    return False
+
+
+def _page_text(page):
+    """`page.get_text()` memoized on the document.
+
+    survey_task reads page 1 through several helpers (USED ON, NAME, title
+    block, watermark, scanned test), and each one used to re-parse the same
+    text; PyMuPDF caches nothing. The memo hangs off the Document object, so
+    it is collected with the document and cannot leak across PDFs. The page-1
+    helpers hold one page; a full BOM scan visits every page, so its memo
+    grows to the page count (bounded by MAX_PDF_PAGES) and is freed when the
+    document closes - the old header probe held the same text in a list
+    anyway, and each page is now parsed once instead of twice.
+    """
+    doc = getattr(page, "parent", None)
+    if doc is None:
+        return page.get_text()
+    memo = getattr(doc, "_fermi_text_memo", None)
+    if memo is None:
+        memo = {}
+        try:
+            doc._fermi_text_memo = memo
+        except (AttributeError, TypeError):
+            # A build that refuses attributes: fall back, never fail the read.
+            return page.get_text()
+    if page.number not in memo:
+        memo[page.number] = page.get_text()
+    return memo[page.number]
 
 
 def extract_bom_from_text(doc, issues=None):
@@ -1571,7 +1649,7 @@ def extract_bom_from_text(doc, issues=None):
     entries = []
     header = _doc_has_parts_header(doc)
     for page_num, page in enumerate(doc, 1):
-        text = page.get_text()
+        text = _page_text(page)
         blocked = ()
         if len(text.strip()) < OCR_MIN_CHARS:
             # Scanned (image-only) page: OCR decides its content. If the
@@ -1612,17 +1690,24 @@ def extract_bom_from_text(doc, issues=None):
 
 
 def _words_by_row(words):
-    # Same tolerance-3 row clustering as Format 4.
+    # Same tolerance-3 row clustering as Format 4. Row keys are kept sorted so
+    # each word costs a bisect plus at most two probes, not a scan of every
+    # existing bucket: a dense scanned parts list (2,000 words, 200 rows) paid
+    # ~4x10^5 comparisons per page. Two live keys can sit exactly 3 apart, so a
+    # word between them is ambiguous: it joins the nearer key (ties to the
+    # lower), where the old linear scan took whichever bucket it met first.
     rows = {}
+    keys = []
     for w in words:
         x0, y0, word = w[0], w[1], w[4]
-        found_row = False
-        for ry in rows:
-            if abs(ry - y0) < 3:
-                rows[ry].append((x0, word))
-                found_row = True
-                break
-        if not found_row:
+        i = bisect.bisect_left(keys, y0)
+        near = [keys[j] for j in (i - 1, i)
+                if 0 <= j < len(keys) and abs(keys[j] - y0) < 3]
+        if near:
+            ry = min(near, key=lambda k: (abs(k - y0), k))
+            rows[ry].append((x0, word))
+        else:
+            keys.insert(i, y0)
             rows[y0] = [(x0, word)]
     return rows
 
@@ -1891,11 +1976,11 @@ def extract_used_on(doc):
     values = []
     if doc.page_count == 0:
         return values
-    if len(doc[0].get_text().strip()) < OCR_MIN_CHARS:
+    if len(_page_text(doc[0]).strip()) < OCR_MIN_CHARS:
         ocr_used, _ocr_name, _ocr_bom = OCR.analyze_page(doc[0])
         if ocr_used:
             return ocr_used
-    lines = [l.strip() for l in doc[0].get_text().splitlines()]
+    lines = [l.strip() for l in _page_text(doc[0]).splitlines()]
     for i, line in enumerate(lines):
         if not USED_RE.match(line):
             continue
@@ -1916,11 +2001,11 @@ def extract_drawing_name(doc):
     """Extract the drawing NAME from the title block (first page)."""
     if doc.page_count == 0:
         return None
-    if len(doc[0].get_text().strip()) < OCR_MIN_CHARS:
+    if len(_page_text(doc[0]).strip()) < OCR_MIN_CHARS:
         _ocr_used, ocr_name, _ocr_bom = OCR.analyze_page(doc[0])
         if ocr_name:
             return ocr_name
-    lines = [l.strip() for l in doc[0].get_text().splitlines()]
+    lines = [l.strip() for l in _page_text(doc[0]).splitlines()]
     lines = [l for l in lines if l]
     skip_words = {"SHEET", "REV", "DATE", "SCALE", "SIZE", "TITLE", "NUMBER",
                   "DRAWING NUMBER", "MATERIAL", "N/A", "USED ON", "1 OF 1"}
@@ -2074,7 +2159,7 @@ def extract_title_block(doc, issues=None):
     if doc.page_count == 0:
         return None, None
     page = doc[0]
-    if len(page.get_text().strip()) < OCR_MIN_CHARS:
+    if len(_page_text(page).strip()) < OCR_MIN_CHARS:
         if not (OCR.available and OCR.enabled):
             return None, None
         try:
@@ -2161,7 +2246,7 @@ def detect_watermark(doc, issues=None):
             issues.append(f"watermark layer check failed: {e}")
     for page in itertools.islice(doc, WATERMARK_MAX_PAGES):
         try:
-            m = WATERMARK_TEXT_RE.search(page.get_text())
+            m = WATERMARK_TEXT_RE.search(_page_text(page))
         except (RuntimeError, ValueError) as e:
             if issues is not None:
                 issues.append("watermark text check failed: "
@@ -2263,7 +2348,7 @@ def _doc_is_scanned(doc):
     """True when the first page has no usable text layer (image-only)."""
     if doc.page_count == 0:
         return False
-    return len(doc[0].get_text().strip()) < OCR_MIN_CHARS
+    return len(_page_text(doc[0]).strip()) < OCR_MIN_CHARS
 
 
 def _pdf_size_issue(pdf_path):
@@ -2441,7 +2526,7 @@ def resolve_jobs(n=None):
     return min(os.cpu_count() or 4, MAX_JOBS)
 
 
-def run_parallel(task, paths, jobs=0, ocr_enabled=True):
+def run_parallel(task, paths, jobs=0, ocr_enabled=True, progress=None):
     """Task results (OCR event delta stripped) for every path, in input order.
 
     jobs <= 1 runs serially in-process; otherwise a process pool. Both
@@ -2454,8 +2539,14 @@ def run_parallel(task, paths, jobs=0, ocr_enabled=True):
     call under the `if __name__ == "__main__":` guard: spawn re-imports the
     caller in every worker (this is Python's spawn contract, not a choice made
     here - the package CLI and its launcher already do it).
+
+    `progress(done, total)`, when given, is called after each completed task
+    in both branches so a long batch can report liveness instead of a frozen
+    terminal. `paths` may be any iterable: it is materialised once here, since
+    the callback needs a total.
     """
     jobs = resolve_jobs(jobs)
+    paths = list(paths)
     # Probe once per run context (a failed probe sets reason) and never reset
     # here: the parent context carries the events/memos earlier phases recorded.
     # Serial would otherwise record every sparse page as scanned and skip it,
@@ -2464,8 +2555,13 @@ def run_parallel(task, paths, jobs=0, ocr_enabled=True):
             and not OCR.available and OCR.reason is None):
         _probe_tesseract()
     if jobs <= 1:
-        return [r[:-1] for r in (task(p) for p in paths)]
-    from concurrent.futures import ProcessPoolExecutor
+        results = []
+        for p in paths:
+            results.append(task(p)[:-1])
+            if progress is not None:
+                progress(len(results), len(paths))
+        return results
+    from concurrent.futures import as_completed, ProcessPoolExecutor
     # Explicit spawn context: fork is unsafe in a multi-threaded parent, and
     # pinning spawn keeps the start method identical across the 3.11/3.12
     # Ubuntu legs and the Windows leg (the platform default differs). Worker
@@ -2477,9 +2573,19 @@ def run_parallel(task, paths, jobs=0, ocr_enabled=True):
         # Merge and trim as each result arrives. list(ex.map(...)) would hold
         # every worker's OCR delta alongside its payload until the whole batch
         # finished, which is the peak on a large scanned run; consumed this
-        # way each delta is dropped as soon as it is folded in.
-        results = []
-        for r in ex.map(task, paths):
+        # way each delta is dropped as soon as it is folded in. Retrieving map
+        # results in input order blocked the callback behind a slow early PDF,
+        # so a long scan looked frozen while later PDFs had already finished;
+        # as_completed reports in completion order and the slot list restores
+        # the input order the return contract promises.
+        slots = {ex.submit(task, p): i for i, p in enumerate(paths)}
+        results = [None] * len(paths)
+        done = 0
+        for fut in as_completed(slots):
+            r = fut.result()
             OCR.merge_events(r[-1])
-            results.append(r[:-1])
+            results[slots[fut]] = r[:-1]
+            done += 1
+            if progress is not None:
+                progress(done, len(paths))
     return results

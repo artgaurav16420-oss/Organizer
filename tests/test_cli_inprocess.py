@@ -541,6 +541,45 @@ def test_cli_main_run_lock_lost(monkeypatch, tmp_path):
     assert exc.value.code == 2
 
 
+def test_cli_main_lock_lost_keeps_the_stealers_lock(monkeypatch, tmp_path):
+    # After abandon_run_lock the CLI must pass None to release_run_lock in the
+    # finally block: with the heartbeat entry gone, release takes its
+    # token-less branch and unlinks unconditionally, deleting the new
+    # holder's live lock.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    lock = out / ".fermi_organizer.lock"
+    lock.write_text("stealer", encoding="utf-8")
+    ctx = _minimal_ctx()
+    monkeypatch.setattr(cli_module, "run_full", lambda *a, **k: (ctx, lock))
+    monkeypatch.setattr(cli_module, "run_lock_lost", lambda held: True)
+    monkeypatch.setattr(sys, "argv",
+                        ["organize_fermi_pdfs.py", str(in_dir),
+                         "--output", str(out), "--no-ocr"])
+    with pytest.raises(SystemExit) as exc:
+        cli_module.main()
+    assert exc.value.code == 2
+    assert lock.read_text(encoding="utf-8") == "stealer", (
+        "the stolen lock belongs to the new holder and must survive")
+
+
+def test_unresolvable_tilde_exits_1_without_a_traceback(monkeypatch, capsys):
+    # Path.expanduser raises RuntimeError on POSIX when the home of a
+    # `~user` spelling cannot be resolved; that is a bad path like any other.
+    def boom(self):
+        raise RuntimeError("Could not determine home directory")
+
+    monkeypatch.setattr(Path, "expanduser", boom)
+    monkeypatch.setattr(sys, "argv",
+                        ["organize_fermi_pdfs.py", "~nosuchuser"])
+    with pytest.raises(SystemExit) as exc:
+        cli_module.main()
+    assert exc.value.code == 1
+    assert "ERROR: cannot resolve" in capsys.readouterr().err
+
+
 def test_cli_main_ocr_events_reported(monkeypatch, tmp_path, capsys):
     in_dir = tmp_path / "in"
     in_dir.mkdir()
@@ -573,14 +612,16 @@ def test_cli_main_report_write_oserror(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cli_module, "run_lock_lost", lambda held: False)
     monkeypatch.setattr(cli_module, "release_run_lock", lambda held: None)
 
-    original_write_text = Path.write_text
+    original_open = os.open
 
-    def boom(self, *a, **k):
-        if self.name.startswith("organize_fermi_pdfs_report_"):
+    def boom(path, flags, *a, **k):
+        # _write_report opens its sibling with os.open rather than write_text,
+        # so the injected failure has to hit that call.
+        if "organize_fermi_pdfs_report_" in str(path):
             raise OSError("no write")
-        return original_write_text(self, *a, **k)
+        return original_open(path, flags, *a, **k)
 
-    monkeypatch.setattr(Path, "write_text", boom)
+    monkeypatch.setattr(cli_module.os, "open", boom)
     monkeypatch.setattr(sys, "argv",
                         ["organize_fermi_pdfs.py", str(in_dir),
                          "--output", str(out), "--no-ocr"])
@@ -665,3 +706,119 @@ def test_write_report_survives_an_undecodable_filename_byte(tmp_path):
     # Valid UTF-8: the surrogate is rendered as a visible escape, not dropped.
     assert report.read_bytes().decode("utf-8").splitlines() == [
         "ok line", "bad \\udcff name"]
+
+
+def test_write_report_does_not_follow_a_preplanted_link(tmp_path):
+    # A shared output folder can hold a link planted at the report's name.
+    # write_text() on the final name truncates and rewrites the link target,
+    # so the link's contents must be untouched after the run.
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me\n", encoding="utf-8")
+    report = tmp_path / "organize_fermi_pdfs_report.txt"
+    try:
+        os.link(victim, report)
+    except OSError:
+        pytest.skip("hardlinks unavailable on this filesystem")
+
+    cli_module._write_report(report, ["ok line"])
+
+    assert victim.read_text(encoding="utf-8") == "keep me\n"
+    assert report.read_text(encoding="utf-8") == "ok line\n"
+    assert report.stat().st_nlink == 1
+
+
+def test_write_report_replaces_a_preplanted_tmp_link(tmp_path):
+    # A link planted at the temporary name is unlinked (the link itself,
+    # never its target, since unlink does not follow) and the report is then
+    # created fresh there, so the write neither follows nor fails on it.
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me\n", encoding="utf-8")
+    report = tmp_path / "organize_fermi_pdfs_report.txt"
+    tmp = report.with_name(f"{report.name}.~{os.getpid()}")
+    try:
+        os.link(victim, tmp)
+    except OSError:
+        pytest.skip("hardlinks unavailable on this filesystem")
+
+    cli_module._write_report(report, ["ok line"])
+
+    assert victim.read_text(encoding="utf-8") == "keep me\n"
+    assert report.read_text(encoding="utf-8") == "ok line\n"
+    assert report.stat().st_nlink == 1
+
+
+def test_write_report_replaces_a_stale_sibling(tmp_path):
+    # A hard-killed run leaves the PID-named sibling behind. A later run that
+    # reuses the PID must still write its report, not degrade to a silent
+    # "report not saved" warning.
+    report = tmp_path / "organize_fermi_pdfs_report.txt"
+    tmp = report.with_name(f"{report.name}.~{os.getpid()}")
+    tmp.write_text("partial\n", encoding="utf-8")
+
+    cli_module._write_report(report, ["ok line"])
+
+    assert report.read_text(encoding="utf-8") == "ok line\n"
+    assert not tmp.exists()
+
+
+def test_write_report_is_not_executable(tmp_path):
+    # os.open defaults to 0o777; a data file opened through it must still land
+    # 0o666 & ~umask like write_text did, not gain the execute bit.
+    if os.name == "nt":
+        pytest.skip("POSIX permission bits")
+    report = tmp_path / "organize_fermi_pdfs_report.txt"
+    cli_module._write_report(report, ["ok line"])
+    assert report.stat().st_mode & 0o111 == 0
+
+
+def test_write_report_closes_the_fd_when_fdopen_fails(tmp_path, monkeypatch):
+    # fdopen failing must close the descriptor and remove the created
+    # sibling, not leak both.
+    report = tmp_path / "organize_fermi_pdfs_report.txt"
+    captured = []
+
+    def boom(fd, *a, **k):
+        captured.append(fd)
+        raise OSError("fdopen failed")
+
+    monkeypatch.setattr(cli_module.os, "fdopen", boom)
+    with pytest.raises(OSError):
+        cli_module._write_report(report, ["ok line"])
+    assert not [p for p in tmp_path.iterdir() if ".~" in p.name]
+    with pytest.raises(OSError):
+        os.fstat(captured[0])  # closed: an open fd would still stat
+
+
+def test_usage_text_names_the_launcher_not_the_module():
+    # python -m fermi_organizer.cli used to print "usage: cli.py ..." so the
+    # help never named the documented launcher.
+    assert cli_module.build_parser().prog == "organize_fermi_pdfs.py"
+
+
+def test_input_folder_expands_a_leading_tilde(monkeypatch, tmp_path, make_pdf):
+    # PowerShell does not expand "~/..." inside a quoted argument; passing the
+    # literal path used to exit 1 with "not a directory".
+    make_pdf(tmp_path / "F10126106.pdf", ["NAME", "Bracket assembly"])
+    real = os.path.expanduser
+    monkeypatch.setattr(os.path, "expanduser",
+                        lambda p: str(tmp_path) if p == "~" else real(p))
+    out = tmp_path / "Output"
+    out.mkdir()
+    monkeypatch.setattr(sys, "argv",
+                        ["organize_fermi_pdfs.py", "~", "--output", str(out),
+                         "--dry-run", "--no-ocr", "--jobs", "1"])
+    assert cli_module.main() is None
+    assert list(out.glob("organize_fermi_pdfs_report_*.txt"))
+
+
+def test_keyboard_interrupt_exits_130(monkeypatch, tmp_path, capsys):
+    # A Ctrl-C surfaced as a traceback and the interpreter's exit 1, which
+    # scripts read as a refused run rather than an interrupt.
+    monkeypatch.setattr(cli_module, "_dispatch_mode",
+                        lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    monkeypatch.setattr(sys, "argv",
+                        ["organize_fermi_pdfs.py", str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        cli_module.main()
+    assert exc.value.code == 130
+    assert "Interrupted." in capsys.readouterr().err
