@@ -316,6 +316,8 @@ is not required.
   and earlier, which trigger only on a malicious tessdata `.traineddata`, never
   on drawings. 5.5.5 fixes nine further advisories (2026-11-26, six of them
   high), eight of which are triggered by crafted or odd-geometry page images
-  rather than a model file — the floor moved again for that reason. Both are
-  bounded here by subprocess timeouts, see
-  [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+  rather than a model file — the floor moved again for that reason. The CLI
+  OCR passes are subprocess-bounded (a timeout kills the child), but the
+  in-process full-page pass is not: its thread is joined with a 120 s timeout
+  and then abandoned, so a run never hangs on it while the call itself may
+  keep running. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

@@ -385,7 +385,15 @@ def test_log_ocr_startup_enabled_with_version_and_old_warning(monkeypatch):
     monkeypatch.setattr(extraction.OCR, "tesseract_path", "/x/tesseract")
     floor = cli_module._OCR_SECURITY_FLOOR
     floor_txt = ".".join(str(part) for part in floor)
-    below = f"{floor[0]}.{floor[1]}.{floor[2] - 1}"
+    # Borrow from the field above when a component is 0: `5.5.0` minus one
+    # patch is `5.5.-1`, which the digit parse reads as 5.5.1 - above the
+    # floor, so no warning fires and the test would fail for the wrong reason.
+    if floor[2]:
+        below = f"{floor[0]}.{floor[1]}.{floor[2] - 1}"
+    elif floor[1]:
+        below = f"{floor[0]}.{floor[1] - 1}.99"
+    else:
+        below = f"{floor[0] - 1}.99.99"
     monkeypatch.setattr(extraction.OCR, "version", below)
     cli_module._log_ocr_startup(logged.append)
     assert logged[0] == f"OCR: enabled (tesseract: /x/tesseract, v{below})"

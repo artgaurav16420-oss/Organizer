@@ -38,6 +38,11 @@ All notable changes to the Fermi PDF organizer are recorded here.
 - **The cve-watch standing action covers both batches.** The filed issue no
   longer asks only about "model-file advisories": it names the image-triggered
   batch too, since those are the ones a drawing can reach.
+- **The OCR timeout claim is accurate.** `README.md` and the notices said the
+  OCR passes were "bounded by subprocess timeouts". The CLI calls are, but the
+  in-process `get_textpage_ocr` full-page pass runs in a daemon thread joined
+  with a 120 s timeout and then abandoned (Python cannot kill a thread), so
+  the run never hangs on it while the call itself may keep running.
 - **Two notice corrections.** The 2026-08 batch's publication date is
   GitHub's 2026-08-25..-08-31 rather than a single 2026-09-10 date, and the
   unconfirmed "up to CVSS 8.6" figure is gone (GitHub scores one of the eight

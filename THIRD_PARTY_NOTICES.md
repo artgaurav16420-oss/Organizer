@@ -116,14 +116,16 @@ runtime. Versions match `requirements.txt` / `requirements.lock`.
   inherited too, and the release notes say "fixes nine security advisories".
 - **The floor is 5.5.5.** Scope here: a hostile or merely unusual drawing is
   now the plausible trigger for the 2026-11-26 batch, not only a planted
-  `.traineddata`, though the CLI OCR invocations stay subprocess-bounded
-  (120/180 s timeouts) and one failed strip is retried rather than aborting
-  the page. (The separate in-process `get_textpage_ocr` full-page pass is
-  also bounded: it runs in a thread that is joined with
-  `OCR_INPROCESS_TIMEOUT_SEC` = 120 s, and a timeout is reported as an OCR
-  issue rather than hanging the run.)
+  `.traineddata`. The CLI OCR invocations stay subprocess-bounded (120/180 s
+  timeouts) and one failed strip is retried rather than aborting the page.
+  The separate in-process `get_textpage_ocr` full-page pass is bounded
+  differently: it runs in a daemon thread that is joined with
+  `OCR_INPROCESS_TIMEOUT_SEC` = 120 s (plus a 2 s grace) and then abandoned if
+  still running, since a Python thread cannot be killed. The run never hangs
+  on it and the page is reported as an OCR issue, but the abandoned call can
+  keep consuming resources in the background until it finishes.
   - **Standing action:** re-check upstream releases; the floor tracks the
-    first release containing the eight patches.
+    first release containing both advisory batches.
 
 ## This project's own license
 
