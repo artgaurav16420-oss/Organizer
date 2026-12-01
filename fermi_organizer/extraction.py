@@ -79,7 +79,8 @@ from .config import (
     OCR_USED_ON_DY_TOP,
     OCR_USED_ON_GAP_MAX,
     OCR_VAL_RE,
-    PARTS_HEADER_COMBO_RE,
+    PARTS_HEADER_FERMI_RE,
+    PARTS_HEADER_ITEM_RE,
     PARTS_HEADER_RE,
     SINGLE_LINE_RE,
     SIZE_RE,
@@ -204,7 +205,7 @@ class _OcrContext:
         self._anon_docs = OrderedDict()
 
     def _export_for_pymupdf(self, install_dir):
-        """Export a common-dir Tesseract install to the process environment.
+        """Export a detected Tesseract install to the process environment.
 
         This global mutation exists for exactly one consumer: PyMuPDF's
         in-process OCR (`get_textpage_ocr`) resolves the tesseract binary and
@@ -229,8 +230,14 @@ class _OcrContext:
         if install_dir not in os.environ.get("PATH", "").split(os.pathsep):
             os.environ["PATH"] = (install_dir + os.pathsep
                                   + os.environ.get("PATH", ""))
-        os.environ.setdefault("TESSDATA_PREFIX",
-                              os.path.join(install_dir, "tessdata"))
+        # Only export a datadir that is really there. TESSDATA_PREFIX wins over
+        # every other lookup inside PyMuPDF, and on POSIX the binary lives in
+        # /usr/bin while tessdata sits under share/ - a guessed nonexistent
+        # path would break OCR that works today. Where tessdata is not beside
+        # the binary, the PATH entry above lets PyMuPDF's own search find it.
+        tessdata = os.path.join(install_dir, "tessdata")
+        if os.path.isdir(tessdata):
+            os.environ.setdefault("TESSDATA_PREFIX", tessdata)
 
     def subprocess_env(self):
         """Explicit env for OUR tesseract child processes (never the global).
@@ -297,6 +304,22 @@ class _OcrContext:
         # parsed (the CLI then skips the version note/warning).
         m = re.search(rb"(\d+)\.(\d+)\.(\d+)", (ver.stdout or b"") + (ver.stderr or b""))
         self.version = m.group(0).decode() if m else None
+        # PyMuPDF's in-process OCR (get_textpage_ocr -> get_tessdata) resolves
+        # the binary and its tessdata from the process environment only:
+        # TESSDATA_PREFIX, then `tesseract --list-langs`, then `where
+        # tesseract`. An install reachable only through TESSERACT_EXE leaves
+        # all three empty, so every OCR page failed with "No tessdata specified
+        # and Tesseract is not installed" while this method already reported
+        # OCR as available. Always go through the exporter, even when this
+        # directory is already on PATH: it also drops the prefix of an install
+        # an earlier detection exported, which would otherwise stay first on
+        # PATH and feed PyMuPDF a stale tesseract and tessdata. The prepend
+        # itself is idempotent (see _export_for_pymupdf).
+        exe_dir = os.path.dirname(exe)
+        if exe_dir:
+            self._export_for_pymupdf(exe_dir)
+            if os.path.isdir(os.path.join(exe_dir, "tessdata")):
+                self.install_dir = exe_dir
         return exe
 
     def _anon_key(self, parent):
@@ -486,11 +509,18 @@ class _OcrContext:
         """Human-readable OCR summary lines for the run report.
 
         One line per scanned PDF with its OCR pages, USED ON, NAME and BOM
-        counts, then a totals line. Empty when OCR never ran.
+        counts, then a totals line. Empty when OCR never ran. Events replayed
+        from the organized-extraction cache are left out: their pages and
+        fields are reused from an earlier run, so listing them (or their
+        timing) would credit this run with OCR work it did not do.
         """
         lines = []
         total_pages, total_secs = 0, 0.0
-        for path, ev in sorted(self.events.items()):
+        live = [(p, ev) for p, ev in sorted(self.events.items())
+                if not ev.get("cached")]
+        if not live:
+            return lines
+        for path, ev in live:
             stem = Path(path).name
             pages = ", ".join(str(p + 1) for p in sorted(ev["pages"]))
             fields = []
@@ -508,7 +538,7 @@ class _OcrContext:
             lines.append(f"  {stem}: page(s) {pages}: " + "; ".join(fields))
             total_pages += len(ev["pages"])
             total_secs += ev["secs"]
-        lines.append(f"  OCR total: {len(self.events)} pdf(s), {total_pages} page(s), "
+        lines.append(f"  OCR total: {len(live)} pdf(s), {total_pages} page(s), "
                      f"{total_secs:.1f}s")
         return lines
 
@@ -546,6 +576,19 @@ class _OcrContext:
 
     def merge_events(self, delta):
         """Fold a worker's `event_delta` back into the parent's event map."""
+        self._merge(delta, cached=False)
+
+    def replay_events(self, events):
+        """Fold OCR events recorded by an earlier run into this one.
+
+        A cache hit re-uses the record, so it keeps its pages/NAME/BOM (the
+        Scanned sheet and the NAME vote still see the drawing) and is marked
+        `cached`: it contributes no seconds and no line to `report_lines`,
+        which describes OCR work this run actually did.
+        """
+        self._merge(events, cached=True)
+
+    def _merge(self, delta, cached):
         for k, ev in (delta or {}).items():
             cur = self.events.setdefault(k, {"pages": set(), "used_on": None,
                                              "name": None, "bom": [], "secs": 0.0})
@@ -558,11 +601,25 @@ class _OcrContext:
                 if v not in cur["bom"]:
                     cur["bom"].append(v)
             cur["secs"] += ev.get("secs", 0.0)
+            if cached:
+                cur["cached"] = True
 
 
 # Run-scoped singleton (deliberate, not hidden global state): cli resets it
 # once per run and worker processes re-init it per process.
 OCR = _OcrContext()
+
+
+def ocr_event_key(path):
+    """`OCR.events` key for one PDF path, exactly as `doc_key` builds it.
+
+    A document opened through `_open_pdf` reports the native path as its name,
+    so the cache must store and look up events under the same normalised
+    string; a raw path misses on Windows (case-insensitive, backslash
+    normalised) and a cache hit would then replay no OCR event at all.
+    """
+    return os.path.normcase(str(_native(path)))
+
 
 # Test seam: monkeypatch to intercept PDF opening in the worker tasks.
 def _native(path):
@@ -1490,7 +1547,9 @@ def _doc_has_parts_header(doc):
     for text in texts:
         lines = [raw.strip() for raw in text.splitlines()]
         for i, line in enumerate(lines):
-            if PARTS_HEADER_RE.match(line) or PARTS_HEADER_COMBO_RE.search(line):
+            if (PARTS_HEADER_RE.match(line)
+                    or (PARTS_HEADER_ITEM_RE.search(line)
+                        and PARTS_HEADER_FERMI_RE.search(line))):
                 return True
             if ITEM_RE.match(line):
                 for dy in (-2, -1, 1, 2):
@@ -2155,13 +2214,22 @@ def detect_watermark(doc, issues=None):
 # OCR events found in workers are merged back so the parent OCR report stays
 # complete. resolve_jobs(0/None) = auto = CPU count; 1 = serial.
 # ---------------------------------------------------------------------------
+def _probe_tesseract():
+    """Locate Tesseract once, recording a failed check in OCR.reason.
+
+    Shared by the pool's worker initializer and the serial branch: both must
+    leave the OCR context available before any task reads a sparse page.
+    """
+    try:
+        OCR.ensure_tesseract()
+    except (OSError, subprocess.SubprocessError, RuntimeError) as e:
+        OCR.reason = f"tesseract check failed: {e}"
+
+
 def _ocr_worker_init(ocr_enabled):
     OCR.reset(enabled=ocr_enabled)
     if ocr_enabled:
-        try:
-            OCR.ensure_tesseract()
-        except (OSError, subprocess.SubprocessError, RuntimeError) as e:
-            OCR.reason = f"tesseract check failed: {e}"
+        _probe_tesseract()
 
 
 def _strip_self_ref(used, pdf_path):
@@ -2258,6 +2326,12 @@ def title_task(pdf_path):
         msg = issues[0] if issues else "skipped"
         return ("error", msg, None, delta)
     return ("ok", used, name, delta)
+
+
+# Engine version folded into the organized-extraction cache fingerprint
+# (runmodes): a PyMuPDF upgrade can change text geometry and therefore the
+# BOM/NAME output a cache entry would replay.
+PDF_ENGINE_VERSION = pymupdf.__version__
 
 
 def org_task(pdf_path):
@@ -2370,14 +2444,25 @@ def resolve_jobs(n=None):
 def run_parallel(task, paths, jobs=0, ocr_enabled=True):
     """Task results (OCR event delta stripped) for every path, in input order.
 
-    jobs <= 1 runs serially in-process; otherwise a process pool. Worker OCR
-    events are merged back into the parent OCR context so the OCR report
-    stays complete. A pool caller must keep its call under the
-    `if __name__ == "__main__":` guard: spawn re-imports the caller in every
-    worker (this is Python's spawn contract, not a choice made here - the
-    package CLI and its launcher already do it).
+    jobs <= 1 runs serially in-process; otherwise a process pool. Both
+    branches probe OCR in the PARENT first, and a pool worker primes itself
+    again in _ocr_worker_init: the context a library caller owns has never
+    been primed, and the parent's `OCR.available` feeds the extraction cache
+    fingerprint, so a pool run that skipped it would key its cache on a
+    Tesseract-less reading. Worker OCR events are merged back into the parent
+    OCR context so the OCR report stays complete. A pool caller must keep its
+    call under the `if __name__ == "__main__":` guard: spawn re-imports the
+    caller in every worker (this is Python's spawn contract, not a choice made
+    here - the package CLI and its launcher already do it).
     """
     jobs = resolve_jobs(jobs)
+    # Probe once per run context (a failed probe sets reason) and never reset
+    # here: the parent context carries the events/memos earlier phases recorded.
+    # Serial would otherwise record every sparse page as scanned and skip it,
+    # and the pool branch would fingerprint the cache without Tesseract.
+    if (ocr_enabled and OCR.enabled
+            and not OCR.available and OCR.reason is None):
+        _probe_tesseract()
     if jobs <= 1:
         return [r[:-1] for r in (task(p) for p in paths)]
     from concurrent.futures import ProcessPoolExecutor

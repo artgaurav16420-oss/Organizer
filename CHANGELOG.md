@@ -4,6 +4,219 @@ All notable changes to the Fermi PDF organizer are recorded here.
 
 ## Unreleased
 
+### Fix: first bot-review round on the branch diff
+
+- **The `.txt` report is always written.** A POSIX filename whose bytes the
+  locale cannot decode reaches the log as lone surrogates (`os.fsdecode`),
+  and plain UTF-8 refuses to encode them: the write raised after placement
+  had already copied files, so the run exited with a tree and no report.
+  Undecodable characters are written as visible `\udcXX` escapes.
+- **A replaced tree copy is re-extracted.** The organized-extraction cache
+  keyed on size and mtime alone, so a restore that put both back replayed a
+  record describing different bytes. The key now also carries ctime (POSIX
+  inode change time, Windows creation time), and `ORG_CACHE_VERSION` moved
+  to 2, so the first delta after the upgrade re-extracts the tree once.
+- **A dry run logs the copy the real run makes.** After re-homing a child
+  folder under a superseding revision, the index was remapped even though a
+  dry run moves nothing: the second claimant of one child read a path that
+  exists only in the plan, refused it as unlistable, and the dry-run log
+  omitted the copy the real run performs.
+- **A whole-folder move refuses drawings the plan files elsewhere.** The
+  supersede move now carries only same-base same-sheet exports, so a
+  sibling sheet in the folder is not buried under a parent its plan never
+  names. Adoption compares the exact planned path instead of the planned
+  folder name (two drawings can share a name under different parents), and
+  a plan-aware move also checks PDFs nested below the folder rather than
+  trusting the tree "by construction".
+- **A stale Tesseract on PATH is replaced, not reused.** `ensure_tesseract`
+  returned early when the found install's directory was already first on
+  PATH, leaving a previously exported install's PATH and `TESSDATA_PREFIX`
+  in place, so PyMuPDF's in-process OCR could read the old binary and
+  tessdata. The export always runs now and drops the install it replaces.
+
+### Fix: final review pass on the branch diff
+
+- **A repair promotes an archived sheet that has no live twin.** With the
+  per-sheet supersede matching, an archived sheet of the promoted revision
+  whose own sheet is missing from the tree never enters the supersede pairs:
+  it is placed as a new drawing. It was then left out of the promotion count
+  and its `_superseded/` source was never cleared, so a byte-identical
+  duplicate of a live drawing stayed in the archive and every later workbook
+  listed it under Superseded. A staged archive copy that ends up live now
+  counts as promoted and has its source removed, in a real run and in a dry
+  run's plan alike.
+- **Two sheets of one revision bump can both adopt the same child.**
+  `_move_children_under_superseding` recorded each move in `moved_dirs` but
+  never applied it to the organized index, so the second claimant read the
+  pre-move path, refused the move with "could not list folder", and the run
+  exited 0 with the child under one sheet only. The index now describes the
+  tree as it is, and a child claimed twice in one pass is copied for the
+  second claimant - the shared-child rule, whatever the starting shape.
+- **A drawing copied under one claimant is not reported as unplaced.**
+  Incremental hands one failure set to several `place_files` calls, and a
+  call only subtracts the stems it copied itself. A shared child refused
+  under one parent and written under another stayed in the set and was
+  listed under Unplaced although the tree held it. `place_files` now shares
+  a `copied_out` set across calls, so a copy clears an earlier refusal in
+  either order, restoring the full/incremental parity the Unplaced section
+  claims.
+- **A malformed extraction-cache record is re-extracted, not trusted.** The
+  sidecar's `ocr` field was passed to `dict(...)` unchecked, so a corrupted
+  record raised out of the run. A record whose `ocr` is not a mapping is now
+  a cache miss.
+- **The pool branch primes the parent's OCR state.** Only workers probed
+  Tesseract, so a library caller with `--jobs` > 1 fingerprinted the
+  extraction cache as Tesseract-less even when it was installed, and could
+  replay records made while it was missing. Both branches probe in the
+  parent now.
+- **Docstrings match the actual order.** `names_from_tree` sorts root folders
+  first, then lexicographically - the current shape, not merely the depth
+  the old walk implied. The nested candidates keep the old walk's order.
+
+### Fix: adversarial review round, 20 findings (highs and mediums)
+
+- **Output-root PDFs are no longer counted as live tree copies.** `place_files`
+  writes into stem folders only, so a PDF sitting directly in the output root is
+  an input original (in-place runs) or a stray file. `scan_output_tree` listed it
+  under `tree`, which let it vouch for a parked `_orphans/` copy that retirement
+  then deleted as "adopted" although nothing had been adopted. The `Files` sheet
+  and the Dashboard live-tree count no longer include root PDFs either, which is
+  what their own "live scan of the organized tree" note always claimed.
+- **A folder name never ends in a space or dot.** `sanitize_folder_name`
+  collapsed whitespace but could still leave a trailing space, and it left a
+  trailing dot, which Win32 trims away when it creates the folder. The planned
+  name then described a folder that does not exist at that path, so
+  `is_dir_link` resolved it to the trimmed name and read the run's own folder
+  as a junction, refusing the whole subtree. Trailing dots and spaces are now
+  stripped together.
+- **A doubled separator no longer hides the revision.** `canonical_stem` turns
+  `F10126106--B` into `F10126106__B`, and `revision_token` read only the first
+  segment after the base - the empty one - so the drawing ranked as
+  revision-less and an older revision superseded it. Empty segments are
+  skipped, and the revision after them is read.
+- **A drawing name the console cannot encode no longer aborts the run.** `log()`
+  printed PDF-derived text to stdout, where cp1252 raised `UnicodeEncodeError`
+  on a name or operator path outside the code page - uncaught, possibly after
+  placement copies were written and before the `.txt` report existed.
+  Unencodable characters now print as visible backslash escapes (`\xNN`,
+  `\uNNNN`, or `\UXXXXXXXX` beyond the BMP), and the `.txt` report is written
+  as UTF-8, so it keeps the real text.
+- **The parts-header check is linear again.** `PARTS_HEADER_COMBO_RE` coupled
+  `ITEM` and `FERMI` with an unbounded `.*` in both orders, which backtracked
+  quadratically on a long text-extraction line. The two tokens are now searched
+  independently on each line.
+- **An install reachable only through `TESSERACT_EXE` is exported to PyMuPDF.**
+  PyMuPDF's in-process OCR resolves Tesseract from `TESSDATA_PREFIX`,
+  `tesseract --list-langs` and `where tesseract` only, so a binary named by
+  `TESSERACT_EXE` was reported available while every OCR page read zero words.
+  Its directory is now put on `PATH`, and `TESSDATA_PREFIX` is set when
+  `tessdata` really sits beside it, exactly as for a common-dir install. A
+  prefix is never guessed for a directory that has no `tessdata`, so POSIX
+  installs keep working.
+- **The serial path probes Tesseract for library callers.**
+  `run_parallel(jobs=1)` runs in the parent process, which only the CLI startup
+  block primed. A library caller got OCR enabled but unavailable, so sparse
+  pages were recorded as scanned and then skipped. The serial branch now probes
+  once when the context is enabled but unprimed, and never resets the events
+  earlier phases recorded.
+- **Run-lock reads go through `treescan.native()`.** Every ownership check
+  opened the lock path unprefixed, so an output root at 238+ units failed with
+  ENOENT and the run both refused to start and could never read its own lock
+  again, locking the tree out permanently. All six ownership reads and the
+  output-root existence check now use the native view.
+- **A planned copy can no longer vouch for the file it is.**
+  `_folder_removable` accepted any byte-identical PDF inside the folder,
+  including a copy already at its own planned path, so pruning could delete a
+  stem's last copies and still report success. A file that is its own check now
+  keeps the folder ("already at its planned path"), and a descendant whose
+  ancestor is itself a link is not treated as a planned copy.
+- **A folder shared with another drawing is never relocated.** Repair moved a
+  folder to the planned parent of whichever candidate it saw, burying a root
+  assembly that shared the folder, and reported exit 0. `folder_foreign_pdfs`
+  now takes a co-residency predicate and the rename/re-home call sites pass
+  the plan: a stem the plan puts in the same folder (including two sheets of
+  one base whose names collide) shares it, while a drawing planned anywhere
+  else - a sibling sheet included - is foreign. A folder holding a foreign
+  drawing, or one that cannot be listed, is refused with a warning and lands in
+  the review list. A folder holding old exports of the same drawing is still
+  movable, which it was not before.
+- **A planned folder that already exists is filled, not skipped.**
+  `_place_copy` returned false without a word when the target existed, so
+  repair quietly left the claimed copy off plan and exited 0. An existing
+  directory is now filled, an existing file is reported, and a refused copy
+  records a review entry.
+- **A refused planned copy is reported.** `reconcile_tree` recorded nothing
+  when a planned copy failed, so `--repair` exited 0 on a tree it had not
+  fixed. The refusal now lands in the review list, and the run exits 2.
+- **An incremental run that places nothing now refuses.** `_incremental_place`
+  tracked only the fan-out cap, so when every kept root met a guard (a leftover
+  file where the folder goes, a failed copy, a linked ancestor) the run placed
+  nothing and still exited 0. Every placement helper now reports through
+  `place_files`' hook, and the run is a placement refusal exactly as full mode
+  reports it.
+- **A diamond child keeps its direct copy in a same-batch run.** The root case
+  marked every descendant of a new caretaker as already copied under that
+  claimant, although only the root itself sits directly there. A child listed
+  by the claimant's own BOM lost its direct copy when it arrived in the same
+  batch as its intermediate parent, so the tree depended on batch grouping.
+  Only the root's own pair is marked now.
+- **Incremental and repair report the same roots as full mode.** The Roots
+  sheet, the ROOTS KPI and the Unplaced section came from the plan rather than
+  from what the run placed, so a cap-dropped root named a folder that was never
+  created and its stranded PDFs appeared nowhere. Both now come from the roots
+  placement actually copied for, with parked `_orphans/` copies subtracted.
+  Incremental also passes `place_files`' failed set, so a stem whose copy met a
+  guard is listed under Unplaced exactly as full mode lists it. Repair keeps
+  its own review list, which names the folder it refused to touch.
+- **A delta no longer re-extracts the whole tree.** Incremental and repair
+  re-open every organized PDF so their reported decisions stay whole-tree,
+  which meant full-archive OCR on every batch. `_scan_organized` now reuses a
+  per-stem record from `.fermi_organizer_org_cache.json` at the output root
+  when the tree copy's size and mtime match, replays its OCR event so NAME
+  votes and the Scanned sheet are unchanged, and re-extracts anything new,
+  changed, unreadable or errored. The event is keyed the way `doc_key` keys
+  `OCR.events` (`ocr_event_key`, `os.path.normcase` of the native path), so a
+  hit on Windows replays instead of silently storing `ocr: null`. Replayed
+  events are marked cached: they add no OCR-report line and no seconds, since
+  that work belongs to the run that did it. The fingerprint carries the record
+  version, the OCR mode, OCR availability and the Tesseract version, the
+  PyMuPDF version and a digest of `extraction.py` plus `config.py` (whose
+  regexes and tolerances decide what a record holds), so an upgraded tool or a
+  newly installed Tesseract never replays an old decision. Dry runs read the
+  cache but never write it.
+- **The workbook walks the output tree once.** `names_from_tree` and the
+  workbook scan enumerated the same unchanged tree back to back, each resolving
+  every directory twice for the link check. `treescan.walk_output_tree` now
+  returns the PDF lists and the live directories in one pruned walk,
+  `names_from_tree` sorts that list shallower-first to keep the old walk's
+  "a root folder wins over a stale nested copy" rule, and the workbook takes
+  the same scan. A 3,000-folder tree drops from about 2.9 s of enumeration to
+  1.5 s per workbook pass.
+- **A first dry-run into a fresh `--output` takes the run lock.** The lock was
+  skipped when the folder did not exist, yet the post-work creates it to write
+  the shared workbook and `<xlsx>.history.json`; a concurrent run's unlocked
+  read-modify-write lost 11 of 24 history rows in a measured race.
+  `acquire_run_lock` now creates the folder and locks it, mapping an
+  uncreatable folder to exit 1. The `.txt` and its workbook link are still
+  skipped when the tree did not exist at run start, and the log now says
+  `Report NOT saved (no output folder at run start)`.
+- **A revision bump supersedes its own sheet, not a sibling.**
+  `_detect_supersede_pairs` kept one "latest organized stem" per base, so a
+  base holding a sheet set (`F10126106_A___DWG1` / `___DWG2`) had a single
+  representative for both sheets. A later `DWG2` revision archived that
+  representative - sometimes the untouched `DWG1` live copy - and a whole set
+  arriving at once had only its first sheet swapped, the rest placed as new
+  PDFs while the tree kept the old sheet. Matching is now keyed on
+  `(base, sheet token)`. An incoming sheet the tree does not hold falls back to
+  an untokened tree copy only - the plain stem is its own sheet, so a sheeted
+  export still bumps it - and a tokened sibling is never taken: it is a
+  different drawing that must stay live. One untokened copy promotes the first
+  sheet of a set into its folder; every further sheet is placed as a new
+  drawing beside it, never over the sibling the round already consumed. A
+  `CHK` against a sheeted base still ranks as unapproved and is archived.
+  Repair is the exception: its sheets come from one archived revision, so
+  every one of them is promoted over the single tree copy they replace.
+
 ### Dependencies: PyMuPDF 2.1, and the Tesseract floor moves to 5.5.4
 
 - **`pymupdf==2.1`** (`requirements.txt`, `pyproject.toml`, and a regenerated

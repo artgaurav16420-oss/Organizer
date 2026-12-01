@@ -25,6 +25,7 @@ from .runmodes import (
     run_incremental,
     run_repair,
 )
+from .treescan import walk_output_tree
 
 
 _LOG_CTRL_RE = re.compile(
@@ -133,7 +134,11 @@ def _refresh_workbook(ctx: RunContext, output, report_path, run_time, dry_run, i
         return
     try:
         names = dict(ctx["names"])
-        for base, name in names_from_tree(output).items():
+        # One walk of the output tree, shared with the workbook below: the
+        # folder names for this fallback and the PDF lists for its sheets come
+        # from the same unchanged tree.
+        live = walk_output_tree(output)
+        for base, name in names_from_tree(output, dirs=live["dirs"]).items():
             names.setdefault(base, name)
         # Explicit remap: RunContext uses used_on_mismatches, refresh_from_run wants mismatches.
         mismatches: list[tuple[str, str, list[str]]] = ctx["used_on_mismatches"]
@@ -148,7 +153,7 @@ def _refresh_workbook(ctx: RunContext, output, report_path, run_time, dry_run, i
             titleblock_mismatches=ctx["titleblock_mismatches"],
             scanned=ctx["scanned"], watermarks=ctx["watermarks"], log=log,
             placement_refused=ctx.get("placement_refused", False),
-            skipped_roots=ctx.get("skipped_roots", []))
+            skipped_roots=ctx.get("skipped_roots", []), live=live)
         if xlsx:
             log(f"  Excel report saved to: {xlsx}")
     except Exception as e:
@@ -233,8 +238,16 @@ def _dispatch_mode(args, folder, output, jobs, log):
                     rekey=args.rekey_titleblock, hold_lock=True)
 
 
-def _write_artifacts(ctx, args, output, report_path, run_time, log, log_lines):
-    """Post-work: refusal warnings, the OCR block, the .txt report, workbook."""
+def _write_artifacts(ctx, args, output, report_path, run_time, log, log_lines,
+                     had_tree=True):
+    """Post-work: refusal warnings, the OCR block, the .txt report, workbook.
+
+    `had_tree` is whether the output folder existed when the run started. A
+    first dry-run into a fresh --output now gets that folder up front (the run
+    lock lives inside it and the workbook goes there), but it still writes no
+    .txt and no report link: README - a missing --output is created for the
+    workbook only.
+    """
     skipped = ctx.get("skipped_roots", [])
     if skipped:
         names = ", ".join(r for r, _ in skipped[:5])
@@ -250,23 +263,28 @@ def _write_artifacts(ctx, args, output, report_path, run_time, log, log_lines):
             "orphan/archive copies still ran); review the "
             "BOM graph (report + workbook still written)")
 
-    if OCR.enabled and OCR.events:
+    # Cache-replayed events are excluded by report_lines, so an all-reused
+    # run has nothing to report here.
+    ocr_lines = OCR.report_lines() if OCR.enabled and OCR.events else []
+    if ocr_lines:
         log("")
         log("--- OCR (scanned pages) ---")
-        for line in OCR.report_lines():
+        for line in ocr_lines:
             log(line)
 
-    if output.is_dir():
+    if had_tree:
         try:
-            report_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+            _write_report(report_path, log_lines)
             log(f"  Report saved to:     {report_path}")
         except OSError as e:
             log(f"  WARNING: report not saved ({report_path}): {e}")
     else:
-        log(f"  Report NOT saved (output folder missing): {output}")
+        log(f"  Report NOT saved (no output folder at run start): {output}")
 
-    _refresh_workbook(ctx, output, report_path, run_time, args.dry_run,
-                      args.incremental, log, repair=args.repair)
+    # report_path None for a run that wrote no .txt: the workbook uses it only
+    # as the history row's report link, which must stay empty.
+    _refresh_workbook(ctx, output, report_path if had_tree else None, run_time,
+                      args.dry_run, args.incremental, log, repair=args.repair)
 
 
 def _refusal_exit_code(ctx):
@@ -296,10 +314,51 @@ def _escape_char(match):
     return "\\u%04x" % ord(ch) if ord(ch) > 0xff else "\\x%02x" % ord(ch)
 
 
+def _write_report(report_path, log_lines):
+    """Write the .txt report as UTF-8, escaping undecodable filename bytes.
+
+    `_console_safe` only degrades the console line. On POSIX a filename with
+    bytes the locale cannot decode reaches the log as lone surrogates
+    (os.fsdecode), which plain UTF-8 refuses to encode - the write raised
+    after placement had already copied files. `backslashreplace` renders them
+    as visible \\udcXX escapes, so the report is always written and stays valid
+    UTF-8. OSError still propagates to the caller's warning.
+    """
+    report_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8",
+                           errors="backslashreplace")
+
+
+def _console_safe(msg, stream=None):
+    """Render `msg` so the console stream can encode it.
+
+    A drawing NAME or an operator path outside the console code page (cp1252
+    on a default Windows install) makes print() raise UnicodeEncodeError;
+    uncaught, that aborts the run - possibly after placement copies were
+    written and before the .txt report exists. Unencodable characters are
+    rendered as visible backslash escapes (\\xNN, \\uNNNN or \\UXXXXXXXX,
+    whichever `backslashreplace` picks), the same treatment _plain_log_text
+    gives control characters. The .txt report keeps the real text: it is
+    written as UTF-8, so only the console line is degraded.
+    """
+    stream = sys.stdout if stream is None else stream
+    encoding = getattr(stream, "encoding", None)
+    if not encoding or msg.isascii():
+        return msg
+    try:
+        msg.encode(encoding)
+    except UnicodeEncodeError:
+        return msg.encode(encoding, "backslashreplace").decode(encoding, "replace")
+    return msg
+
+
 def main(argv=None):
     """Parse args, run the selected mode, write the report + live workbook."""
     parser, args = _parse_args(argv)
     folder, output = _resolve_folders(parser, args)
+    # Whether the tree existed when the run started: acquire_run_lock creates
+    # a missing --output up front, but a first dry-run still skips the .txt
+    # report and its workbook link (see _write_artifacts).
+    had_tree = output.is_dir()
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     report_path = output / f"organize_fermi_pdfs_report_{timestamp}.txt"
@@ -307,7 +366,7 @@ def main(argv=None):
 
     def log(msg):
         msg = _plain_log_text(msg)
-        print(msg)
+        print(_console_safe(msg))
         log_lines.append(msg)
 
     run_time = datetime.now().isoformat(timespec="seconds")
@@ -337,7 +396,8 @@ def main(argv=None):
         sys.exit(2)
 
     try:
-        _write_artifacts(ctx, args, output, report_path, run_time, log, log_lines)
+        _write_artifacts(ctx, args, output, report_path, run_time, log, log_lines,
+                         had_tree)
     finally:
         # The lock spans the shared-file post-work too: report + workbook are
         # read-modify-write files, so a second run must not enter until they
