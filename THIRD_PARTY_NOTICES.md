@@ -1,7 +1,10 @@
 # Third-Party Notices
 
 Informational notices for third-party components this project depends on or uses at
-runtime. Versions match `requirements.txt` / `requirements.lock`.
+runtime. Versions listed here follow the current `requirements.txt` /
+`requirements.lock` pins; no gate compares the two files, so update this file in
+the same commit as a pin bump (the OSV sweep in `.github/scripts/cve_watch.py`
+reads the lock directly and does not depend on this prose).
 
 ## PyMuPDF 2.2
 
@@ -47,7 +50,7 @@ runtime. Versions match `requirements.txt` / `requirements.lock`.
 
 - **License:** BSD-3-Clause, plus 0BSD / MIT / Zlib for bundled components
   (`numpy`'s own LICENSES_bundled directory). Transitive dependency of PyMuPDF
-  2.0 (layout model input preparation).
+  2.2 (layout model input preparation).
 
 ## onnxruntime 1.31.1
 
@@ -126,6 +129,14 @@ runtime. Versions match `requirements.txt` / `requirements.lock`.
   keep consuming resources in the background until it finishes.
   - **Standing action:** re-check upstream releases; the floor tracks the
     first release containing both advisory batches.
+
+## Vendored inside the PyMuPDF wheel (MuPDF, Brotli)
+
+MuPDF and Brotli ship inside the `pymupdf` wheel and have no PyPI
+distribution name of their own, so the OSV sweep in `.github/scripts/cve_watch.py`
+cannot query them. An advisory against either is invisible to that gate and
+must be checked by hand against upstream release notes at bump time. This is
+a recorded gap, not a compensating control.
 
 ## This project's own license
 

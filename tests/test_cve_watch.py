@@ -27,11 +27,14 @@ def test_tesseract_floor_in_sync():
 
     assert script_pin == readme_floor == notices_floor
 
-    # The startup warning carries the floor a second time, as a tuple and in
-    # the message it logs. Both are read here so a documentation bump cannot
-    # leave the warning telling operators about a floor that no longer holds.
-    cli_floor = re.search(r"_OCR_SECURITY_FLOOR = \((\d+), (\d+), (\d+)\)", cli)
-    assert cli_floor, "cli.py no longer defines _OCR_SECURITY_FLOOR"
+    # The startup warning carries the floor a second time, as a tuple (defined
+    # once in config.py and read by both cli.py and extraction.py) and in the
+    # message it logs. Both are read here so a documentation bump cannot leave
+    # the warning telling operators about a floor that no longer holds.
+    config = _read("fermi_organizer/config.py")
+    cli_floor = re.search(r"OCR_SECURITY_FLOOR = \((\d+), (\d+), (\d+)\)",
+                          config)
+    assert cli_floor, "config.py no longer defines OCR_SECURITY_FLOOR"
     assert ".".join(cli_floor.groups()) == script_pin, (
         f"_OCR_SECURITY_FLOOR is {'.'.join(cli_floor.groups())}, "
         f"TESS_PIN is {script_pin}")
@@ -125,15 +128,44 @@ def test_cve_watch_parses_and_runs_with_stubbed_network():
     assert not any("openpyxl 3.1.5 released" in t for t in tracked)
 
 
-def test_advisory_query_is_best_effort():
-    # A failed OSV call warns and returns [], it never aborts the watch.
+def test_advisory_query_failure_propagates():
+    # A failed OSV call must not become an empty advisory list: that reported a
+    # clean sweep over a closure it never inspected. The failure surfaces.
+    import pytest
+
     watch = _load_watch()
 
     def boom(url, payload):
         raise OSError("network down")
 
     watch._post_json = boom
-    assert watch.advisories_for("pymupdf", "1.28.2") == []
+    with pytest.raises(OSError):
+        watch.advisories_for("pymupdf", "1.28.2")
+
+
+def test_advisory_check_fails_the_run_when_any_query_fails():
+    # One unreachable endpoint must still query the rest (so a real advisory
+    # after it is not hidden) and then exit nonzero, not 0.
+    import pytest
+
+    watch = _load_watch()
+    pins = watch.locked_pins()
+    assert len(pins) > 2
+    failing = sorted(pins)[0]
+    queried = []
+
+    def flaky(pkg, ver):
+        queried.append(pkg)
+        if pkg == failing:
+            raise OSError("boom")
+        return []
+
+    watch.advisories_for = flaky
+    watch._track = lambda title, body: None
+    with pytest.raises(SystemExit) as exc:
+        watch.check_advisories([])
+    assert exc.value.code == 1
+    assert set(queried) == set(pins), "a failure must not stop later queries"
 
 
 def test_advisory_check_covers_every_locked_distribution():

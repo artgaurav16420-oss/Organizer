@@ -7,7 +7,9 @@ hashed lock installs, and no open `cve-watch` issue already tracks it, per the
 standing re-check actions in THIRD_PARTY_NOTICES.md. Dedupe reads open
 `cve-watch` issues and matches titles locally (GitHub search parses version
 text oddly). Any `gh` failure aborts nonzero (loud red workflow) instead of
-risking duplicate or missing issues.
+risking duplicate or missing issues. An OSV query that fails for any locked
+distribution also fails the run: a gate that could not see must not report a
+clean sweep.
 """
 import json
 import re
@@ -51,14 +53,16 @@ def advisories_for(package, version):
     The version-string diff above only notices a *newer release*. An advisory
     against the pinned version itself (CVE-2026-82035 was exactly that) stayed
     invisible, which is the case this query exists to catch.
+
+    A failed query raises (OSError/ValueError from `_post_json`) rather than
+    returning an empty list: an unreachable OSV would otherwise report a clean
+    sweep over a closure it never inspected. `check_advisories` keeps going
+    after a failure so one bad package does not hide the rest, and fails the
+    job at the end.
     """
     payload = {"package": {"name": package, "ecosystem": "PyPI"},
                "version": version}
-    try:
-        data = _post_json(OSV_API, payload)
-    except (OSError, ValueError) as e:
-        print(f"WARNING: OSV query failed for {package} {version}: {e}")
-        return []
+    data = _post_json(OSV_API, payload)
     out = []
     for vuln in data.get("vulns", []) or []:
         summary = (vuln.get("summary") or vuln.get("details") or "").splitlines()
@@ -90,10 +94,19 @@ def check_advisories(open_titles):
         print("WARNING: no pins read from requirements.lock; "
               "skipping the advisory check")
         return
+    unqueried = []
     for package, version in pins.items():
         if not version:
             continue
-        for vuln_id, summary in advisories_for(package, version):
+        try:
+            advisories = advisories_for(package, version)
+        except (OSError, ValueError) as e:
+            # Query the remaining packages first: a single flaky endpoint must
+            # not hide an advisory against every package after it.
+            print(f"ERROR: OSV query failed for {package} {version}: {e}")
+            unqueried.append(package)
+            continue
+        for vuln_id, summary in advisories:
             print(f"{package} {version}: advisory {vuln_id} - {summary}")
             needle = f"{package} advisory {vuln_id}"
             if any(needle in t for t in open_titles):
@@ -105,8 +118,14 @@ def check_advisories(open_titles):
                  f"- Package: `{package}`\n- Pinned: `{version}`\n"
                  f"- Advisory: `{vuln_id}`\n- Summary: {summary}\n\n"
                  "Standing action: confirm the affected code path is unused "
-                 "here (see docs/adr/0003-pymupdf-cve-pin.md for the compensating "
-                 "control) or bump/mitigate."))
+                 "here (see THIRD_PARTY_NOTICES.md and docs/adr/0004-python-311-floor.md "
+                 "for the compensating control) or bump/mitigate."))
+    if unqueried:
+        print(f"ERROR: OSV advisory check incomplete: {len(unqueried)} of "
+              f"{len(pins)} locked distributions unqueried "
+              f"({', '.join(sorted(unqueried))}); failing the run so the gap "
+              "is visible instead of reporting a clean sweep")
+        sys.exit(1)
 
 
 def _gh(*args):
@@ -174,15 +193,15 @@ def check_pymupdf(open_titles):
         print("pymupdf tracking issue already open; nothing to do")
         return
     _track(
-        f"PyMuPDF {latest} released - re-check CVE-2026-82035 fix status "
-        f"(pin is {pin})",
+        f"PyMuPDF {latest} released - re-check the pin (pin is {pin})",
         ("A newer PyMuPDF release exists on PyPI.\n\n"
          f"- Pinned: `{pin}` (`requirements.txt`)\n"
          f"- Latest: `{latest}`\n\n"
-         "Standing action (THIRD_PARTY_NOTICES.md): verify whether this "
-         "release contains the CVE-2026-82035 fix commit `b2c8f3a`; if so, "
-         "bump `pyproject.toml`, `requirements.txt`, and "
-         "`requirements.lock` together and re-run the suite."))
+         "Standing action (THIRD_PARTY_NOTICES.md): read the release notes and "
+         "GitHub advisories for anything affecting the pinned version; if a "
+         "fix is contained in this release, bump `pyproject.toml`, "
+         "`requirements.txt`, and `requirements.lock` together and re-run the "
+         "suite."))
 
 
 def check_tesseract(open_titles):
