@@ -141,14 +141,14 @@ Use the venv interpreter if the repo has one (`.venv\Scripts\python.exe` on Wind
 - Expect `jobs=2` and `jobs=1` to agree on results; the worker count changes speed, never the plan.
 - Add `--no-ocr` when drawings are known to have text layers; otherwise OCR runs per scan and dominates runtime.
 - Prefer `--output "<input>/Output"` so later runs do not re-scan an organized tree as input.
-- A dry run with no output folder yet still processes scans and builds the workbook even though no text report is created until the folder exists.
+- A dry run with no output folder yet creates that folder up front (the run lock lives inside it) and builds the workbook there, but writes no text report: the report is skipped because the tree did not exist when the run started.
 
 ## Flags
 
 | Flag | Effect |
 |---|---|
 | `--output <dir>` | Target folder for the organized tree. Default: the input folder (in-place). |
-| `--dry-run` | Print the plan, copy nothing. Rebuilds the Excel workbook, and writes the text report only if the output folder exists. |
+| `--dry-run` | Print the plan, copy nothing. Rebuilds the Excel workbook, and writes the text report only if the output folder existed when the run started. |
 | `--incremental` | Process only stems not already in the tree, plus stored `_orphans/`. With nothing new it stops after a zero-count summary and touches nothing. When the batch has new PDFs, existing folders stay but their names are re-applied to this run's plan (a hand-titled folder is renamed back; a folder whose planned parent changed is moved), plus supersede swaps. |
 | `--repair` | Re-apply the current decisions to an existing tree (the positional folder IS the tree; no source scan, no `--output`). Renames folders to the current plan, moves folders onto their planned parent, adopts wrongly parked `_orphans/`, promotes a `_superseded/` copy that out-ranks the live drawing, removes verified duplicates. Places nothing new; a folder is only deleted when every file in it has a byte-identical copy at a planned path. |
 | `--no-ocr` | Disable the OCR fallback for scanned (image-only) PDFs. |
@@ -185,7 +185,7 @@ Skipped roots are usually "bag" drawings such as procurement-kit lists, not real
 | `.venv` missing | `uv venv --python 3.11 .venv`, then `uv pip install --python .venv -r requirements.lock -r requirements-dev.txt -e .` (two hashed locks; installing unhashed `requirements.txt` beside `requirements-dev.txt` makes uv demand hashes for every package) |
 | `OCR: unavailable` | Tesseract is not installed. A scanned PDF has no readable BOM of its own. It is placed only if a readable parent BOM references it by filename; otherwise it lands in `_orphans/`. Offer installing Tesseract. |
 | Exit 2 with a placement-refused log line | Fan-out cap hit, not a crash. See Placement refusal above. |
-| `Report NOT saved (output folder missing)` on a dry run | The text report is skipped because the folder does not exist yet. The workbook step runs next and creates the folder, so it exists afterward. |
+| `Report NOT saved (no output folder at run start)` on a dry run | The text report is skipped because the tree did not exist when the run started. The run creates the `--output` folder up front for the lock and the workbook, so it exists afterward. |
 | `WARNING: ...\Output exists. Use --output to target it.` with `--incremental` | Re-run with `--output "<input>\Output"`. |
 | Everything landed in `_orphans/` | The parent drawings are not in the input folder yet. Files are placed once their parents arrive. |
 

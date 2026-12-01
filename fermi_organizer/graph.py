@@ -22,11 +22,12 @@ def is_chk_stem(stem):
 def revision_token(stem):
     """The revision token of a stem ('A', 'AA', 'ZZ'), or "" when it carries
     none. One or two letters only: CHK, DWG2 and any other suffix is not a
-    revision. Upper-cased, so callers compare tokens, not spellings."""
-    parts = stem.split("_")
-    if len(parts) < 2 or not parts[1]:
-        return ""
-    rev = parts[1]
+    revision. Upper-cased, so callers compare tokens, not spellings.
+
+    Empty segments from repeated separators are skipped: canonical_stem turns
+    'F10126106--B' into 'F10126106__B', and that B is the revision (the absent
+    first segment is not)."""
+    rev = next((p for p in stem.split("_")[1:] if p), "")
     if rev.isalpha() and len(rev) <= 2:
         return rev.upper()
     return ""

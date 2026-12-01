@@ -29,6 +29,54 @@ def test_sanitize_folder_name_drops_control_and_bidi_chars():
     assert sanitize_folder_name("ok\u2066name\u2069") == "okname"
 
 
+def test_sanitize_folder_name_never_ends_in_space_or_dot():
+    # Win32 trims a trailing dot or space off the folder it creates, so a plan
+    # name that keeps one names a folder that never exists at that path:
+    # is_dir_link resolves the plan path to the trimmed name and reads our own
+    # folder as a junction. Stripping dots alone left the separating space
+    # behind ('WELDMENT, FIELD .' -> 'WELDMENT, FIELD ').
+    for raw in ("WELDMENT, FIELD .", "BRACKET  . .", "X .", "A . .",
+                "PLATE\t.", "Name...", ".", " . ", "X\u3000."):
+        clean = sanitize_folder_name(raw)
+        assert not clean.endswith((".", " ", "\t")), (raw, clean)
+    assert sanitize_folder_name("WELDMENT, FIELD .") == "WELDMENT, FIELD"
+    assert sanitize_folder_name("BRACKET  . .") == "BRACKET"
+    # Only the trailing run goes: an interior '. ' is part of the name.
+    assert sanitize_folder_name("A . B .") == "A . B"
+    assert sanitize_folder_name("Name...") == "Name"
+
+
+def test_place_files_name_ending_in_dot_leaves_no_trailing_space_in_the_folder(tmp_path):
+    # End-to-end on the real filesystem: the plan path and the folder Win32
+    # actually creates must be the same path, or the linked-ancestor guard
+    # refuses the copy and the drawing silently lands under Unplaced.
+    from fermi_organizer import fsops
+
+    folder = tmp_path / "out"
+    pdf = tmp_path / "F10126106.pdf"
+    pdf.write_bytes(b"%PDF")
+    logged = []
+    placed, failed = [], set()
+
+    total = fsops.place_files({"F10126106": []}, ["F10126106"],
+                              {"F10126106": pdf}, folder, False, logged.append,
+                              names_of={"F10126106": "WELDMENT, FIELD ."},
+                              placed_out=placed, failed_out=failed)
+
+    assert total == 1
+    assert placed == ["F10126106"]
+    assert failed == set()
+    assert [p.name for p in folder.iterdir()] == ["F10126106 WELDMENT, FIELD"]
+    assert (folder / "F10126106 WELDMENT, FIELD" / "F10126106.pdf").is_file()
+    assert not any("symlinked/junction" in m for m in logged)
+
+    # Second run: the folder now exists, so the pre-mkdir link check sees it.
+    assert fsops.place_files({"F10126106": []}, ["F10126106"],
+                             {"F10126106": pdf}, folder, False, logged.append,
+                             names_of={"F10126106": "WELDMENT, FIELD ."}) == 1
+    assert not any("symlinked/junction" in m for m in logged)
+
+
 def test_sanitize_folder_name_keeps_legacy_substitutions():
     assert sanitize_folder_name('a"b/c<d>\\e|f?g*') == "ab-c-d--e-f-g-"
     assert sanitize_folder_name("  many   spaces ") == "many spaces"

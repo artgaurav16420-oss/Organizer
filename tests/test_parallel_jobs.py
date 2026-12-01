@@ -1,4 +1,6 @@
 """Multiprocess path: jobs=2 parity + OCR event merge round-trip."""
+import os
+
 import pytest
 
 from fermi_organizer import extraction
@@ -139,3 +141,137 @@ def test_ocr_worker_init_disabled_skips_the_check(monkeypatch):
     extraction._ocr_worker_init(False)
     assert extraction.OCR.enabled is False
     assert called == []
+
+
+def _point_tesseract_at(tmp_path, monkeypatch):
+    """A real fake exe + an owned PATH, so detection can export without leaking."""
+    install = tmp_path / "Tesseract-OCR"
+    install.mkdir()
+    exe = install / "tesseract.exe"
+    exe.write_bytes(b"fake tesseract binary")
+    monkeypatch.setenv("TESSERACT_EXE", str(exe))
+    monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
+    monkeypatch.delenv("TESSDATA_PREFIX", raising=False)
+
+
+def test_run_full_jobs1_primes_ocr_for_a_library_caller(tmp_path, make_pdf,
+                                                       monkeypatch):
+    # jobs=1 runs in the parent process, and only the CLI startup block (or a
+    # pool worker's initializer) ever probed Tesseract. A library caller that
+    # enabled OCR itself had available=False, so every scanned page was
+    # recorded as scanned and then read text-only: the same input got its NAME
+    # only at jobs >= 2.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    _write_tree(make_pdf, in_dir)
+    # Image-only page: no text layer, so only OCR can read its title block.
+    make_pdf(in_dir / "F10126109.pdf", [])
+
+    _point_tesseract_at(tmp_path, monkeypatch)
+
+    class _Proc:
+        stdout = b"tesseract 5.5.4"
+        stderr = b""
+        returncode = 0
+
+    monkeypatch.setattr(extraction.subprocess, "run", lambda *a, **k: _Proc())
+
+    def fake_words(page, issues=None, page_label=""):
+        # Only stubbed where CI has no Tesseract: the sparse page.
+        if page.get_text().strip():
+            return []
+        return [(72, 60, 110, 72, "NAME", 0, 0, 0),
+                (120, 74, 200, 86, "SCANNED", 0, 0, 1),
+                (210, 74, 260, 86, "PART", 0, 0, 2)]
+
+    monkeypatch.setattr(extraction.OCR, "words_cached", fake_words)
+    monkeypatch.setattr(extraction, "_ocr_words_zoom", lambda *a, **k: [])
+
+    extraction.OCR.reset(enabled=True)
+    assert extraction.OCR.available is False
+
+    ctx = run_full(in_dir, tmp_path / "out", True, lambda msg: None, jobs=1)
+
+    assert extraction.OCR.available is True
+    assert ("F10126109", [1]) in ctx["scanned"]
+    assert ctx["names"]["F10126109"] == "SCANNED PART"
+
+
+def test_run_parallel_serial_probes_tesseract_once(tmp_path, monkeypatch):
+    # One probe per run context: a broken install must not spawn a
+    # `tesseract --version` per call, and a disabled run context must not
+    # probe at all.
+    _point_tesseract_at(tmp_path, monkeypatch)
+    calls = []
+
+    class _Proc:
+        stdout = b"tesseract 5.5.4"
+        stderr = b""
+        returncode = 0
+
+    def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        return _Proc()
+
+    monkeypatch.setattr(extraction.subprocess, "run", fake_run)
+    extraction.OCR.reset(enabled=True)
+    assert extraction.OCR.available is False
+
+    for _ in range(3):
+        out = extraction.run_parallel(lambda p: (p, {}), ["a.pdf"], jobs=1)
+        assert out == [("a.pdf",)]
+
+    assert extraction.OCR.available is True
+    assert len(calls) == 1
+
+    extraction.OCR.reset(enabled=False)
+    extraction.run_parallel(lambda p: (p, {}), ["a.pdf"], jobs=1)
+    assert len(calls) == 1
+
+
+def test_run_parallel_serial_failed_probe_is_not_repeated(tmp_path, monkeypatch):
+    # A failed probe records OCR.reason, so the serial branch does not spawn
+    # `tesseract --version` again on every later phase of the same run.
+    _point_tesseract_at(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        raise OSError("tesseract is not runnable")
+
+    monkeypatch.setattr(extraction.subprocess, "run", fake_run)
+    extraction.OCR.reset(enabled=True)
+
+    for _ in range(3):
+        extraction.run_parallel(lambda p: (p, {}), ["a.pdf"], jobs=1)
+
+    assert extraction.OCR.available is False
+    assert extraction.OCR.reason is not None
+    assert len(calls) == 1
+
+
+def _trivial_task(path):
+    """Picklable task for the pool branch: no OCR, empty event delta."""
+    return path, {}
+
+
+def test_run_parallel_pool_primes_the_parent_ocr(tmp_path, monkeypatch):
+    # The organized-extraction cache fingerprint is read in the PARENT, and
+    # the pool branch used to prime only its workers. A library caller with
+    # jobs > 1 therefore fingerprinted the cache as Tesseract-less even when
+    # it was installed, so records made without it were replayed as current.
+    _point_tesseract_at(tmp_path, monkeypatch)
+
+    class _Proc:
+        stdout = b"tesseract 5.5.4"
+        stderr = b""
+        returncode = 0
+
+    monkeypatch.setattr(extraction.subprocess, "run", lambda *a, **k: _Proc())
+    extraction.OCR.reset(enabled=True)
+    assert extraction.OCR.available is False
+
+    assert extraction.run_parallel(_trivial_task, ["x"], jobs=2) == [("x",)]
+
+    assert extraction.OCR.available is True
+    assert extraction.OCR.version == "5.5.4"

@@ -22,7 +22,11 @@ def sanitize_folder_name(name):
                "", name)
     s = s.replace('"', "").replace("/", "-")
     s = re.sub(r'[<>:\\|?*]', "-", s)
-    s = re.sub(r"\s+", " ", s).strip().rstrip(".")
+    # Strip the interleaved '. ' run, not just dots: Win32 trims a trailing
+    # dot or space off the folder it creates, so a plan name ending in one is
+    # a folder that never exists at that path - is_dir_link then resolves it
+    # to the trimmed name and reads our own folder as a junction.
+    s = re.sub(r"\s+", " ", s).strip().rstrip(". ")
     return s
 
 
