@@ -37,6 +37,19 @@ def _exists(path):
     return os.path.exists(_native(path))
 
 
+def _read_lock(path):
+    """A lock or claim file's bytes, read past MAX_PATH (see treescan.native).
+
+    Ownership compares must read the same file `_native` created: with
+    LongPathsEnabled off a plain Path.read_bytes() on a 260+ unit lock path
+    raises FileNotFoundError, which every caller reads as "stolen" (fail
+    closed) - the run aborts at its first _ensure_lock and the lock survives,
+    so the next run's steal cannot read it either.
+    """
+    with open(_native(path), "rb") as f:
+        return f.read()
+
+
 def _islink(path):
     """os.path.islink that sees beyond MAX_PATH."""
     return treescan.islink(path)
@@ -751,7 +764,7 @@ def acquire_run_lock(output, dry_run, log):
     # NOTE: dry_run is intentionally not exempted — a dry-run's sweep report
     # and workbook write must not interleave with a live run's staging either.
     lock = Path(output) / RUN_LOCK_NAME
-    if not Path(output).is_dir():
+    if not _isdir(output):
         # No tree yet (typical for a first dry-run): nothing to protect, and
         # dry-run must not create the folder — skip silently.
         return None
@@ -804,7 +817,7 @@ def acquire_run_lock(output, dry_run, log):
                     "refusing to run unlocked") from e
             return lock
         try:
-            raw = lock.read_bytes()
+            raw = _read_lock(lock)
             age = time.time() - os.path.getmtime(_native(lock))
         except OSError:
             continue  # vanished mid-read; retry the create.
@@ -827,7 +840,7 @@ def acquire_run_lock(output, dry_run, log):
         except OSError:
             continue  # lost the race; re-read on next attempt.
         try:
-            staged = claim.read_bytes()
+            staged = _read_lock(claim)
         except OSError:
             continue
         if staged != raw:
@@ -873,7 +886,7 @@ def release_run_lock(lock):
     _heartbeat_stop(lock)
     if token is not None:
         try:
-            if lock.read_bytes() != token:
+            if _read_lock(lock) != token:
                 return  # stolen: the file is the new holder's, leave it alone
         except FileNotFoundError:
             return  # already removed: nothing of ours left
@@ -921,7 +934,7 @@ def run_lock_lost(lock):
     if lost.is_set():
         return True
     try:
-        if lock.read_bytes() != token:
+        if _read_lock(lock) != token:
             lost.set()
             return True
     except OSError:
@@ -957,10 +970,10 @@ def _heartbeat_beat(lock, token):
     stolen and stop without touching anything).
     """
     try:
-        if lock.read_bytes() != token:
+        if _read_lock(lock) != token:
             return False
         os.utime(_native(lock), None)
-        if lock.read_bytes() != token:
+        if _read_lock(lock) != token:
             return False
     except OSError:
         return False
@@ -1119,13 +1132,17 @@ def find_latest_report(folder):
 
 
 def folder_foreign_pdfs(folder, stem):
-    """PDFs directly in `folder` that do not canonicalize to `stem`.
+    """PDFs directly in `folder` that belong to a different drawing than `stem`.
 
-    A folder holding another drawing's PDF is shared (NAME/revision collision
-    in placement, hand-made input trees); moving it would relocate unrelated
+    One drawing is one base number (`stem.split("_")[0]`): its sheet siblings
+    (`F10126106` / `F10126106___DWG1`) and its revision/CHK exports share that
+    base and live in the same folder by plan, so they are not foreign. A PDF of
+    another drawing makes the folder shared (NAME/revision collision in
+    placement, hand-made input trees); moving it would relocate unrelated
     files. Nested entries are always this stem's descendants by construction.
     Returns None when the folder cannot be listed (caller must fail safe).
     """
+    base = stem.split("_")[0]
     try:
         entries = sorted(folder.iterdir())
     except OSError:
@@ -1134,7 +1151,8 @@ def folder_foreign_pdfs(folder, stem):
     for p in entries:
         if not p.is_file() or p.suffix.lower() != ".pdf":
             continue
-        if canonical_stem(p.stem) != stem:
+        found = canonical_stem(p.stem)
+        if not found or found.split("_")[0] != base:
             foreign.append(p)
     return foreign
 
@@ -1554,8 +1572,10 @@ def _folder_removable(folder, planned_by_stem, output):
     """True when every file under `folder` also exists at a planned path.
 
     The rule that makes repair safe: a folder leaves the tree only after every
-    PDF in its subtree is byte-identical to the copy the plan gives that stem,
-    and it holds no non-PDF file. Returns (ok, reason) for the review line.
+    PDF in its subtree is byte-identical to a planned copy of that stem which
+    sits outside the folder (a twin inside it dies with the rmtree, and a file
+    already at its own planned path is kept, never pruned), and it holds no
+    non-PDF file. Returns (ok, reason) for the review line.
     """
     reason = _subtree_link_or_unlistable(folder, any_link=False)
     if reason is not None and folder.is_dir():
@@ -1586,9 +1606,10 @@ def _folder_removable(folder, planned_by_stem, output):
         stem = canonical_stem(path.stem)
         targets = [output.joinpath(*rel) / path.name
                    for rel in planned_by_stem.get(stem, ())]
-        # The twin must be a different, regular file: a drawing already at its
-        # own planned path would otherwise vouch for the folder it lives in,
-        # and a symlinked "twin" points outside the tree, so neither is an
+        # The twin must be a different, regular file that outlives the rmtree:
+        # a drawing already at its own planned path would otherwise vouch for
+        # the folder it lives in, a twin inside `folder` is deleted with it, and
+        # a symlinked "twin" points outside the tree, so none of them is an
         # independent planned copy. One explicit pass per target (instead of
         # any()) keeps the link and byte checks in one place; the compare itself
         # is _same_bytes, which never consults filecmp's metadata cache, so a
@@ -1596,7 +1617,19 @@ def _folder_removable(folder, planned_by_stem, output):
         # correctness over performance on this destructive path.
         ok = False
         for t in targets:
-            if _islink(t) or t == path or not _exists(t):
+            if _islink(t) or not _exists(t):
+                continue
+            if t == path:
+                # The copy is already where the plan wants it. Pruning this
+                # folder would take the plan's copy away, and reconcile_tree
+                # built its `missing` list before the prune, so nothing would
+                # put it back: an off-plan tree reported as clean.
+                return False, f"{path.name} is already at its planned path"
+            if t.is_relative_to(folder):
+                # A twin inside `folder` is removed with it, so it proves
+                # nothing about the stem surviving. A shared child planned under
+                # two sibling folders in here would otherwise vouch for itself
+                # and take both last copies with the rmtree.
                 continue
             if _has_linked_ancestor(t, output):
                 continue
@@ -1773,10 +1806,12 @@ def _move_folder(stem, folder, target, output, dry_run, log, moved_dirs,
                  organized, lock):
     """Move a folder (with its subtree) to `target`; False when refused.
 
-    Refused for an existing destination, a resulting path over MAX_PATH, or a
-    failed move - each logged, never fatal. A folder shared with another
-    drawing is not refused: repair moves whole subtrees on purpose, and any
-    child that belongs elsewhere is reconciled by its own pass afterwards.
+    Refused for an existing destination, a resulting path over MAX_PATH, a
+    folder shared with another drawing, or a failed move - each logged, never
+    fatal. The folder holds `stem`'s PDF but moves whole, so a PDF of a
+    different drawing directly inside it would be carried along and buried
+    (repair would then report success over a destroyed tree). Fail safe and
+    leave it for review, as placement's shared-folder rule does.
     """
     if _is_dir_link(folder):
         log(f"  WARNING: {stem}: source is a symlink/junction, refusing move "
@@ -1794,6 +1829,17 @@ def _move_folder(stem, folder, target, output, dry_run, log, moved_dirs,
             f"(manual review): {target.relative_to(output)}")
         return False
     source = live_source(folder, moved_dirs)
+    if source is not None:
+        foreign = folder_foreign_pdfs(source, stem)
+        if foreign is None:
+            log(f"  WARNING: {stem}: could not list folder, refusing move "
+                f"(manual review): {folder.relative_to(output)}")
+            return False
+        if foreign:
+            names = ", ".join(p.name for p in foreign)
+            log(f"  WARNING: {stem}: folder shared with {names}, refusing "
+                f"move (manual review): {folder.relative_to(output)}")
+            return False
     longest = longest_dest_path(target, source) if source is not None else None
     if longest is None:
         # Cannot list the subtree, so its deepest path is unknown; a move would
@@ -1824,8 +1870,17 @@ def _move_folder(stem, folder, target, output, dry_run, log, moved_dirs,
 
 
 def _place_copy(stem, organized, target, output, dry_run, log, lock):
-    """Copy a stem's PDF into a second planned folder (multi-claimant case)."""
-    if _exists(target):
+    """Copy a stem's PDF into a second planned folder (multi-claimant case).
+
+    reconcile_tree asks for a planned folder that holds no copy of this stem
+    yet, so an existing folder there is empty (or holds other drawings) and
+    receives the copy - mkdir(exist_ok=True) keeps what is already in it.
+    Skipping on existence instead left the stem off plan with no report.
+    Only a target occupied by a plain file is refused, and that is logged.
+    """
+    if _exists(target) and not _isdir(target):
+        log(f"  WARNING: {stem}: planned folder is a file, skipping copy: "
+            f"{target.relative_to(output)}")
         return False
     live = [p for p in organized.get(stem, []) if p.exists()]
     src = pick_shallowest(live or organized[stem])
@@ -1864,7 +1919,7 @@ def reconcile_tree(organized, planned, output, dry_run, log, moved_dirs,
     organized path under a moved or removed folder is remapped or dropped.
     `planned` is graph.planned_paths output. A folder is deleted only when
     _folder_removable proves every file in it has a byte-identical twin at a
-    planned path, so a stem's last copy is never deleted.
+    planned path outside it, so a stem's last copy is never deleted.
 
     Stems are visited roots-first (by planned depth), so a parent's move lands
     before its children are inspected. Returns (counts, review) with counts
@@ -1931,4 +1986,9 @@ def reconcile_tree(organized, planned, output, dry_run, log, moved_dirs,
         for target in missing:
             if _place_copy(stem, organized, target, output, dry_run, log, lock):
                 counts["copied"] += 1
+            else:
+                # Same rule as the move branch above: a refused copy leaves the
+                # stem off plan, so the run must report it rather than exit 0.
+                note(stem, f"copy to {target.relative_to(output)} refused; "
+                           "no copy at the planned path")
     return counts, review

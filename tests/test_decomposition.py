@@ -579,6 +579,31 @@ def test_normalize_walks_each_directory_once(tmp_path, make_pdf, monkeypatch):
     assert len(set(seen)) == 2, seen
 
 
+def test_normalize_never_renames_a_folder_shared_with_another_drawing(
+        tmp_path, make_pdf):
+    # Normalization renamed a folder after whichever stem's candidate it visited
+    # first, so a hand-made folder holding two drawings got one drawing's name
+    # and every later repair renamed it again (the reported churn).
+    out = tmp_path / "out"
+    folder = out / "F10126999 Parent part"
+    folder.mkdir(parents=True)
+    make_pdf(folder / "F10126999.pdf", ["NAME", "Parent part"])
+    make_pdf(folder / "F10197062.pdf", ["NAME", "Child part"])
+    organized = {"F10126999": [folder / "F10126999.pdf"],
+                 "F10197062": [folder / "F10197062.pdf"]}
+    names = {"F10126999": "F10126999 Parent part",
+             "F10197062": "F10197062 Child part"}
+    logged = []
+
+    renamed = normalize_folder_names(organized, names, out, False,
+                                     logged.append, {})
+
+    assert renamed == 0
+    assert folder.is_dir()
+    assert not (out / "F10197062 Child part").exists()
+    assert any("folder shared with F10126999.pdf" in m for m in logged)
+
+
 def test_copy_org_child_tree_leaves_a_preexisting_staging_tree(tmp_path, make_pdf):
     # A PID can be reused and a crashed run can leave a partial tree at the
     # staging name. A failed copytree must not delete it: it is not ours.

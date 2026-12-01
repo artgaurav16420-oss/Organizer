@@ -2377,6 +2377,85 @@ def test_deep_folder_removal_uses_a_prefixed_root(tmp_path):
     assert not fsops._exists(deep)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="long-path behaviour is Windows-specific")
+def test_run_lock_ownership_reads_past_max_path(tmp_path, monkeypatch):
+    # The lock is created and utime'd through the prefixed view but was read
+    # with plain Path.read_bytes(): at 260+ units the read went blind, every
+    # caller read "stolen" (fail closed), and the run aborted at its first
+    # lock check leaving a lock no later run could steal. Root at 238 units
+    # puts the lock itself at exactly 260, the first unit needing the prefix.
+    import shutil
+
+    root = tmp_path / ("o" * (238 - fsops.path_units(tmp_path) - 1))
+    root.mkdir()
+    assert fsops.path_units(root) == 238, fsops.path_units(root)
+    assert fsops.path_units(root / RUN_LOCK_NAME) == 260
+    # Emulate a host with LongPathsEnabled off, where the unprefixed view is
+    # blind past 260 units (GitHub's Windows runner has long paths enabled, so
+    # without this the defect is invisible). The fixed code opens the prefixed
+    # path, so it never goes through Path.read_bytes.
+    real_read_bytes = Path.read_bytes
+
+    def blind_read_bytes(self):
+        if str(treescan.native(self)) != str(self):
+            raise FileNotFoundError(2, "blind to long paths", str(self))
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", blind_read_bytes)
+    logged = []
+    try:
+        lock = acquire_run_lock(root, False, logged.append)
+        assert lock is not None
+        assert run_lock_lost(lock) is False
+        assert fsops._heartbeat_beat(lock, fsops._heartbeats[str(lock)][3]) is True
+        release_run_lock(lock)
+        assert not fsops._exists(root / RUN_LOCK_NAME)
+
+        # A leftover lock must not lock the tree out: the next run acquires.
+        lock2 = acquire_run_lock(root, False, logged.append)
+        assert lock2 is not None
+        release_run_lock(lock2)
+        assert not fsops._exists(root / RUN_LOCK_NAME)
+    finally:
+        shutil.rmtree("\\\\?\\" + str(tmp_path), ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="long-path behaviour is Windows-specific")
+def test_run_lock_protects_an_output_root_past_max_path(tmp_path, monkeypatch):
+    # "Is there a tree to protect?" was asked with Path.is_dir(), which is
+    # blind past 260 units: a long output root read as absent, acquire_run_lock
+    # returned None, and the run mutated the tree under no lock at all.
+    import shutil
+
+    root = tmp_path / ("o" * (262 - fsops.path_units(tmp_path) - 1))
+    os.makedirs(fsops._native(root))
+    assert fsops.path_units(root) == 262, fsops.path_units(root)
+    real_is_dir = Path.is_dir
+
+    def blind_is_dir(self):
+        if str(treescan.native(self)) != str(self):
+            return False
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", blind_is_dir)
+    real_read_bytes = Path.read_bytes
+
+    def blind_read_bytes(self):
+        if str(treescan.native(self)) != str(self):
+            raise FileNotFoundError(2, "blind to long paths", str(self))
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", blind_read_bytes)
+    try:
+        lock = acquire_run_lock(root, False, lambda m: None)
+        assert lock is not None, "a long output root must still take the lock"
+        assert run_lock_lost(lock) is False
+        release_run_lock(lock)
+        assert not fsops._exists(root / RUN_LOCK_NAME)
+    finally:
+        shutil.rmtree("\\\\?\\" + str(tmp_path), ignore_errors=True)
+
+
 def test_longest_dest_path_refuses_an_unlistable_subtree(tmp_path, monkeypatch):
     # rglob swallows a scandir error and reports an unreadable folder as empty,
     # which reads as "shortest possible path" and lets a rename pass MAX_PATH

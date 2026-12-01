@@ -2041,7 +2041,12 @@ def test_incremental_dry_run_logs_stale_rename_without_touching_it(tmp_path, mak
     stale.mkdir()
     make_pdf(stale / "F10126106.pdf",
              ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Parent"])
-    make_pdf(stale / "F10126107.pdf", ["NAME", "Child part"])
+    # The child sits in its own subfolder, exactly like the non-dry sibling
+    # above: a drawing directly in the stale folder would make it shared, and a
+    # shared folder is never renamed after one of its drawings.
+    stale_child = stale / "F10126107 Stale child"
+    stale_child.mkdir()
+    make_pdf(stale_child / "F10126107.pdf", ["NAME", "Child part"])
     in_dir = tmp_path / "in"
     in_dir.mkdir()
     make_pdf(in_dir / "F10126200.pdf",

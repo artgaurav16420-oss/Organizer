@@ -87,7 +87,7 @@ def test_folder_removable_does_not_vouch_for_its_own_copy(tmp_path):
 
     assert counts["removed"] == 0
     assert (stale_child / "F10197063.pdf").exists()
-    assert any("no identical copy" in line for line in review)
+    assert any("already at its planned path" in line for line in review)
 
 
 def test_folder_removable_refuses_a_symlinked_planned_target(tmp_path):
@@ -131,13 +131,14 @@ def test_folder_removable_keeps_a_symlink_entry(tmp_path):
 
 def test_reconcile_moves_a_misplaced_folder(tmp_path):
     root = tmp_path / "out"
-    (root / "A" / "F1").mkdir(parents=True)
-    (root / "A" / "F1" / "F1.pdf").write_bytes(b"%PDF-1.4\nchild")
-    (root / "WRONG" / "F2").mkdir(parents=True)
-    (root / "WRONG" / "F2" / "F2.pdf").write_bytes(b"%PDF-1.4\nchild2")
-    organized = {"F1": [root / "A" / "F1" / "F1.pdf"],
-                 "F2": [root / "WRONG" / "F2" / "F2.pdf"]}
-    planned = {"F1": [("A", "F1")], "F2": [("A", "F2")]}
+    (root / "A" / "F10126106").mkdir(parents=True)
+    (root / "A" / "F10126106" / "F10126106.pdf").write_bytes(b"%PDF-1.4\nchild")
+    (root / "WRONG" / "F10126107").mkdir(parents=True)
+    (root / "WRONG" / "F10126107" / "F10126107.pdf").write_bytes(b"%PDF-1.4\nchild2")
+    organized = {"F10126106": [root / "A" / "F10126106" / "F10126106.pdf"],
+                 "F10126107": [root / "WRONG" / "F10126107" / "F10126107.pdf"]}
+    planned = {"F10126106": [("A", "F10126106")],
+               "F10126107": [("A", "F10126107")]}
     moved_dirs = {}
     logs = []
 
@@ -145,8 +146,8 @@ def test_reconcile_moves_a_misplaced_folder(tmp_path):
                                     logs.append, moved_dirs)
     assert counts["moved"] == 1
     assert review == []
-    assert (root / "A" / "F2" / "F2.pdf").exists()
-    assert not (root / "WRONG" / "F2").exists()
+    assert (root / "A" / "F10126107" / "F10126107.pdf").exists()
+    assert not (root / "WRONG" / "F10126107").exists()
     # The emptied parent is swept by the mode's post-reconcile pass.
     assert remove_empty_dirs(root, False, lambda m: None) == 1
     assert not (root / "WRONG").exists()
@@ -527,6 +528,324 @@ def test_reconcile_copies_into_a_second_planned_folder(tmp_path, make_pdf):
     assert review == []
     assert sorted(p.relative_to(out).parts[0] for p in organized["F10126106"]) == [
         "A", "B"]
+
+
+def _shared_child_tree(root):
+    """PARENT holding a root copy, an on-plan copy, and two sibling shared copies.
+
+    Both F10126004 copies live inside PARENT, each planned under its own
+    sibling folder there, so each one's only planned twin is the other.
+    """
+    x = root / "PARENT" / "Xdir"
+    y = root / "PARENT" / "Ydir"
+    x.mkdir(parents=True)
+    y.mkdir(parents=True)
+    (root / "PARENT" / "F10126002.pdf").write_bytes(b"%PDF-1.4\nroot")
+    (x / "F10126002.pdf").write_bytes(b"%PDF-1.4\nroot")
+    (x / "SHARED").mkdir()
+    (y / "SHARED").mkdir()
+    (x / "SHARED" / "F10126004.pdf").write_bytes(b"%PDF-1.4\nshared")
+    (y / "SHARED" / "F10126004.pdf").write_bytes(b"%PDF-1.4\nshared")
+    (root / "G_ROOT" / "Xdir").mkdir(parents=True)
+    (root / "G_ROOT" / "Xdir" / "F10126002.pdf").write_bytes(b"%PDF-1.4\nroot")
+    return x, y
+
+
+def test_folder_removable_does_not_accept_a_twin_inside_the_folder(tmp_path):
+    # The delete rule's proof must be existential over copies that OUTLIVE the
+    # rmtree. Two copies of one stem planned under two sibling folders inside
+    # the doomed folder would otherwise vouch for each other and both die.
+    root = tmp_path / "out"
+    for side in ("Xdir", "Ydir"):
+        (root / "PARENT" / side / "SHARED").mkdir(parents=True)
+        (root / "PARENT" / side / "SHARED" / "F10126004.pdf").write_bytes(
+            b"%PDF-1.4\nshared")
+    planned = {"F10126004": [("PARENT", "Xdir", "SHARED"),
+                             ("PARENT", "Ydir", "SHARED")]}
+
+    ok, reason = _folder_removable(root / "PARENT", planned, root)
+
+    assert not ok
+    # Either refusal reason is a fix (a copy at its own planned path is caught
+    # first when rglob reaches one of them); the old code answered True here.
+    assert "F10126004.pdf" in reason
+
+
+def test_reconcile_keeps_every_copy_of_a_stem_whose_twins_are_inside_the_pruned_folder(
+        tmp_path):
+    # Driving the real destructive path: PARENT is an off-plan folder, and its
+    # two shared copies of F10126004 vouched for each other, so reconcile_tree
+    # rmtree'd PARENT and erased both (and only) copies with exit 0. The plan's
+    # third claim must then be filled from a surviving copy.
+    from fermi_organizer.fsops import FolderMoves, reconcile_tree
+
+    root = tmp_path / "out"
+    x, y = _shared_child_tree(root)
+    organized = {"F10126002": [root / "PARENT" / "F10126002.pdf",
+                               x / "F10126002.pdf",
+                               root / "G_ROOT" / "Xdir" / "F10126002.pdf"],
+                 "F10126004": [x / "SHARED" / "F10126004.pdf",
+                               y / "SHARED" / "F10126004.pdf"]}
+    planned = {"F10126002": [("PARENT", "Xdir"), ("G_ROOT", "Xdir")],
+               "F10126004": [("PARENT", "Xdir", "SHARED"),
+                             ("PARENT", "Ydir", "SHARED"),
+                             ("G_ROOT", "Xdir", "SHARED")]}
+    logged = []
+
+    counts, review = reconcile_tree(organized, planned, root, False,
+                                    logged.append, FolderMoves())
+
+    assert counts["removed"] == 0
+    assert (x / "SHARED" / "F10126004.pdf").is_file()
+    assert (y / "SHARED" / "F10126004.pdf").is_file()
+    assert review, "an unreconciled tree must reach the review list (exit 2)"
+    # The plan's third claim is filled from a surviving copy.
+    assert (root / "G_ROOT" / "Xdir" / "SHARED" / "F10126004.pdf").is_file()
+    assert counts["copied"] == 1
+
+
+def test_reconcile_keeps_a_folder_holding_a_copy_already_at_its_planned_path(
+        tmp_path):
+    # PARENT/Xdir/F10126002.pdf sits exactly where the plan wants it, but PARENT
+    # was pruned on the word of the copy at G_ROOT/Xdir, and `missing` was built
+    # before the prune so nothing re-placed it: the tree ended off plan, silently.
+    from fermi_organizer.fsops import FolderMoves, reconcile_tree
+
+    root = tmp_path / "out"
+    x = root / "PARENT" / "Xdir"
+    x.mkdir(parents=True)
+    (root / "PARENT" / "F10126002.pdf").write_bytes(b"%PDF-1.4\nroot")
+    (x / "F10126002.pdf").write_bytes(b"%PDF-1.4\nroot")
+    (root / "G_ROOT" / "Xdir").mkdir(parents=True)
+    (root / "G_ROOT" / "Xdir" / "F10126002.pdf").write_bytes(b"%PDF-1.4\nroot")
+    organized = {"F10126002": [root / "PARENT" / "F10126002.pdf",
+                               x / "F10126002.pdf",
+                               root / "G_ROOT" / "Xdir" / "F10126002.pdf"]}
+    planned = {"F10126002": [("PARENT", "Xdir"), ("G_ROOT", "Xdir")]}
+
+    counts, review = reconcile_tree(organized, planned, root, False,
+                                    lambda m: None, FolderMoves())
+
+    assert counts["removed"] == 0
+    assert counts["moved"] == 0
+    assert (x / "F10126002.pdf").is_file(), "the on-plan copy was pruned"
+    assert any("PARENT" in line for line in review)
+
+
+def test_reconcile_fills_an_existing_planned_folder(tmp_path, make_pdf):
+    # A planned second folder can already exist (left by an earlier refused
+    # copy, or made by hand). _place_copy skipped it silently, so the stem
+    # stayed off plan with no report and repair exited 0.
+    from fermi_organizer.fsops import FolderMoves, reconcile_tree
+
+    out = tmp_path / "out"
+    (out / "A").mkdir(parents=True)
+    make_pdf(out / "A" / "F10126106.pdf", ["NAME", "WIDGET"])
+    (out / "B").mkdir()
+    organized = {"F10126106": [out / "A" / "F10126106.pdf"]}
+    planned = {"F10126106": [("A",), ("B",)]}
+    logged = []
+
+    reconcile_tree(organized, planned, out, True, logged.append, FolderMoves())
+
+    assert any("[DRY-RUN] mkdir+copy F10126106.pdf -> B" in m
+               for m in logged)
+    assert not (out / "B" / "F10126106.pdf").exists()
+
+    counts, review = reconcile_tree(organized, planned, out, False,
+                                    logged.append, FolderMoves())
+
+    assert (out / "B" / "F10126106.pdf").read_bytes() == \
+        (out / "A" / "F10126106.pdf").read_bytes()
+    assert counts["copied"] == 1
+    assert review == []
+
+
+def test_reconcile_warns_when_a_planned_folder_is_a_file(tmp_path, make_pdf):
+    # A plain file where the planned folder belongs is a real refusal: it must
+    # warn (and reach the review list) instead of returning silently.
+    from fermi_organizer.fsops import FolderMoves, reconcile_tree
+
+    out = tmp_path / "out"
+    (out / "A").mkdir(parents=True)
+    make_pdf(out / "A" / "F10126106.pdf", ["NAME", "WIDGET"])
+    (out / "B").write_text("occupied")
+    organized = {"F10126106": [out / "A" / "F10126106.pdf"]}
+    planned = {"F10126106": [("A",), ("B",)]}
+    logged = []
+
+    counts, review = reconcile_tree(organized, planned, out, False,
+                                    logged.append, FolderMoves())
+
+    assert counts["copied"] == 0
+    assert (out / "B").read_text() == "occupied"
+    assert any("planned folder is a file" in m for m in logged)
+    assert counts["review"] == 1
+    assert "copy to B refused" in review[0]
+
+
+def test_reconcile_reports_a_refused_second_copy(tmp_path, make_pdf):
+    # The copy branch only counted the success case, so a refused copy left
+    # the stem off plan while the repair reported "Needs manual review: 0" and
+    # the CLI exited 0. It must reach the review list like a refused move.
+    from fermi_organizer.fsops import FolderMoves, reconcile_tree
+
+    out = tmp_path / "out"
+    (out / "A").mkdir(parents=True)
+    make_pdf(out / "A" / "F10126106.pdf", ["NAME", "WIDGET"])
+    (out / "B").write_bytes(b"occupied")
+    organized = {"F10126106": [out / "A" / "F10126106.pdf"]}
+    planned = {"F10126106": [("A",), ("B",)]}
+
+    counts, review = reconcile_tree(organized, planned, out, False,
+                                    lambda m: None, FolderMoves())
+
+    assert counts["copied"] == 0
+    assert counts["review"] == 1
+    assert "copy to B refused" in review[0]
+    assert "no copy at the planned path" in review[0]
+    assert (out / "B").read_bytes() == b"occupied"
+    assert not (out / "B" / "F10126106.pdf").exists()
+    assert (out / "A" / "F10126106.pdf").is_file()
+
+
+def test_repair_reports_an_off_plan_second_claimant_copy(tmp_path, make_pdf):
+    # End to end: a shared child is planned under both parents; one planned
+    # folder is blocked by a plain file, so repair cannot place that copy and
+    # must report it (exit 2) instead of exiting 0 over an off-plan tree.
+    from fermi_organizer.cli import _refusal_exit_code
+
+    src = tmp_path / "in"
+    src.mkdir()
+    make_pdf(src / "F10127001.pdf",
+             ["FERMI PART LIST", "F10126106 CHILD PART", "NAME", "Parent one"])
+    make_pdf(src / "F10127002.pdf",
+             ["FERMI PART LIST", "F10126106 CHILD PART", "NAME", "Parent two"])
+    make_pdf(src / "F10126106.pdf", ["NAME", "Child widget"])
+    out = tmp_path / "out"
+    run_full(src, out, False, lambda m: None, jobs=1)
+    by_parent = {p.parent.parent.name.split()[0]: p
+                 for p in out.rglob("F10126106.pdf")}
+    assert sorted(by_parent) == ["F10127001", "F10127002"], sorted(by_parent)
+
+    # Break the second planned folder: a plain file where the folder belongs.
+    broken = by_parent["F10127002"].parent
+    keep = by_parent["F10127001"]
+    shutil.rmtree(str(broken))
+    broken.write_bytes(b"occupied")
+
+    lines = []
+    ctx = run_repair(out, dry_run=False, log=lines.append, jobs=1)
+    assert ctx["repair"]["copied"] == 0
+    assert ctx["repair_required"] is True
+    assert len(ctx["repair"]["review"]) == 1
+    line = ctx["repair"]["review"][0]
+    assert "F10126106" in line and "copy to " in line and "refused" in line
+    assert _refusal_exit_code(ctx) == 2
+    assert keep.is_file()
+    assert broken.read_bytes() == b"occupied"
+    assert not broken.is_dir()
+
+    # The plan really did require the second copy: with the blocker gone the
+    # next repair places it and the tree is clean again.
+    broken.unlink()
+    again = run_repair(out, dry_run=False, log=lambda m: None, jobs=1)
+    assert again["repair"]["copied"] == 1
+    assert again["repair"]["review"] == []
+    assert again["repair_required"] is False
+    assert _refusal_exit_code(again) == 0
+    assert len(list(out.rglob("F10126106.pdf"))) == 2
+
+
+def test_reconcile_refuses_a_folder_shared_with_another_drawing(tmp_path):
+    # _move_folder relocated the folder that holds a stem's PDF wholesale, so
+    # one drawing misfiled into another root's folder carried that whole root
+    # (its own PDF and child subtree) under the wrong parent, exit 0.
+    from fermi_organizer.fsops import FolderMoves, reconcile_tree
+
+    out = tmp_path / "out"
+    shared = out / "F10126999 Parent part"
+    shared.mkdir(parents=True)
+    (shared / "F10126999.pdf").write_bytes(b"%PDF-1.4\nparent")
+    (shared / "F10197062.pdf").write_bytes(b"%PDF-1.4\nmisfiled child")
+    organized = {"F10197062": [shared / "F10197062.pdf"]}
+    planned = {"F10197062": [("F10126000 Other root", "F10197062 Child part")]}
+    logged = []
+
+    counts, review = reconcile_tree(organized, planned, out, False,
+                                    logged.append, FolderMoves())
+
+    assert counts["moved"] == 0
+    assert (shared / "F10126999.pdf").is_file(), "the other drawing was carried"
+    assert (shared / "F10197062.pdf").is_file()
+    assert not (out / "F10126000 Other root").exists()
+    assert len(review) == 1 and "refused" in review[0]
+    assert any("folder shared with F10126999.pdf" in m for m in logged)
+
+
+def test_reconcile_moves_a_sheet_set_folder_together(tmp_path):
+    # Guard rail for the shared-folder rule: sheet siblings of one part share a
+    # folder by plan, so they are one drawing and the folder still moves.
+    from fermi_organizer.fsops import FolderMoves, reconcile_tree
+
+    out = tmp_path / "out"
+    wrong = out / "WRONG" / "F10126106 Part"
+    wrong.mkdir(parents=True)
+    (wrong / "F10126106.pdf").write_bytes(b"%PDF-1.4\nsheet 1")
+    (wrong / "F10126106___DWG2.pdf").write_bytes(b"%PDF-1.4\nsheet 2")
+    organized = {"F10126106": [wrong / "F10126106.pdf"],
+                 "F10126106___DWG2": [wrong / "F10126106___DWG2.pdf"]}
+    planned = {"F10126106": [("A", "F10126106 Part")],
+               "F10126106___DWG2": [("A", "F10126106 Part")]}
+
+    counts, review = reconcile_tree(organized, planned, out, False,
+                                    lambda m: None, FolderMoves())
+
+    assert counts["moved"] == 1
+    assert review == []
+    assert (out / "A" / "F10126106 Part" / "F10126106.pdf").is_file()
+    assert (out / "A" / "F10126106 Part" / "F10126106___DWG2.pdf").is_file()
+    assert not wrong.exists()
+
+
+def test_repair_keeps_a_root_whole_when_a_child_is_misfiled_into_it(tmp_path,
+                                                                   make_pdf):
+    # End to end: a child PDF moved into another root's folder must not carry
+    # that root's own PDF and subtree into the other root's child folder, and a
+    # second repair must not churn (the pre-fix run renamed/moved every time).
+    src = tmp_path / "in"
+    src.mkdir()
+    make_pdf(src / "F10126000.pdf",
+             ["FERMI PART LIST", "F10197062 CHILD PART", "NAME", "Other root"])
+    make_pdf(src / "F10197062.pdf", ["NAME", "Child part"])
+    make_pdf(src / "F10126999.pdf",
+             ["FERMI PART LIST", "F10197063 OTHER CHILD", "NAME",
+              "Parent part"])
+    make_pdf(src / "F10197063.pdf", ["NAME", "Other child"])
+    out = tmp_path / "out"
+    run_full(src, out, False, lambda m: None, jobs=1)
+    child = next(out.rglob("F10197062.pdf"))
+    parent_folder = next(p for p in out.iterdir() if p.name.startswith("F10126999"))
+    self_child_folder = next(p for p in out.rglob("F10197063 Other child"))
+    shutil.move(str(child), str(parent_folder / child.name))
+    shutil.rmtree(str(child.parent))
+    assert not child.exists()
+
+    lines = []
+    ctx = run_repair(out, dry_run=False, log=lines.append, jobs=1)
+
+    assert (parent_folder / "F10126999.pdf").is_file()
+    assert (self_child_folder / "F10197063.pdf").is_file()
+    other_root = next(p for p in out.iterdir() if p.name.startswith("F10126000"))
+    assert not list(other_root.rglob("F10126999.pdf")), "root was buried"
+    assert any("F10197062" in line for line in ctx["repair"]["review"])
+    assert ctx["repair_required"] is True
+
+    before = sorted(str(p) for p in out.rglob("*"))
+    again = run_repair(out, dry_run=False, log=lambda m: None, jobs=1)
+    assert sorted(str(p) for p in out.rglob("*")) == before
+    assert again["repair"]["renamed"] == 0
+    assert again["repair"]["moved"] == 0
 
 
 def test_repair_cleanup_warns_when_rmtree_fails(tmp_path, monkeypatch):

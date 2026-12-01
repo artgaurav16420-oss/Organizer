@@ -1166,11 +1166,23 @@ def normalize_folder_names(organized, folder_names, output, dry_run, log, moved_
     # per sheet and a refused rename is retried for the next one, and nested
     # folders overlap, so uncached measuring is quadratic in the tree.
     measured = {}
+    shared = {}
 
     def measure(target, source):
         if source is None:
             return None
         return longest_dest_path(target, source, measured)
+
+    def foreign_drawings(source, stem):
+        """PDFs in `source` of another drawing, or None when unlistable.
+
+        Cached per (folder, base): a sheet set offers one candidate per sheet
+        for the same folder, and the answer cannot change inside one pass.
+        """
+        key = (source, stem.split("_")[0])
+        if key not in shared:
+            shared[key] = folder_foreign_pdfs(source, stem)
+        return shared[key]
 
     for stem, path, wanted in candidates:
         folder = _resolve_moved_folder(path.parent, moved_dirs)
@@ -1183,13 +1195,25 @@ def normalize_folder_names(organized, folder_names, output, dry_run, log, moved_
         # unreadable and makes every later repair refuse to touch it.
         # After an ancestor rename in this same pass the resolved folder is
         # virtual; measure the subtree at the path that is still on disk.
-        longest = measure(target, live_source(folder, moved_dirs))
+        source = live_source(folder, moved_dirs)
+        longest = measure(target, source)
         if longest is None:
             # Cannot measure the deepest descendant (the folder is virtual after
             # an earlier rename in this pass, or unlistable): refuse rather than
             # guess, or the rename can push a file past MAX_PATH unseen.
             log(f"  WARNING: {stem}: folder name not normalized "
                 f"(cannot measure the deepest path): {target.relative_to(output)}")
+            continue
+        foreign = foreign_drawings(source, stem)
+        if foreign is None:
+            log(f"  WARNING: {stem}: folder name not normalized "
+                f"(cannot list folder): {target.relative_to(output)}")
+            continue
+        if foreign:
+            names = ", ".join(p.name for p in foreign)
+            log(f"  WARNING: {stem}: folder name not normalized "
+                f"(folder shared with {names}, manual review): "
+                f"{target.relative_to(output)}")
             continue
         if path_units(target) > MAX_PATH or path_units(longest) > MAX_PATH:
             log(f"  WARNING: {stem}: folder name not normalized "
