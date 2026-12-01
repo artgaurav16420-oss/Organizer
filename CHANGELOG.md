@@ -4,6 +4,22 @@ All notable changes to the Fermi PDF organizer are recorded here.
 
 ## Unreleased
 
+### Dependencies: PyMuPDF 2.2
+
+- **`pymupdf==2.2`** (`requirements.txt`, `pyproject.toml`, and a regenerated
+  `requirements.lock`; `pymupdf4llm` and `pymupdf_layout` move with it in
+  lockstep). 2.2 is a linear successor of 2.1 — verified 2026-12-01: the
+  CVE-2026-82035 fix commit `b2c8f3a` compares "ahead" against the 2.2 tag
+  with nothing behind it, and the tag's `src/__main__.py` still carries the
+  separator stripping — with an identical dependency set and the same
+  `>=3.11` floor. It also fixes 2.0's `Table.extract()` decimal-point
+  regression, which 2.1 still carried, so a parts-list cell holding a decimal
+  can yield a different string than it did on 2.1. The ONNX layout model stays
+  disabled at import.
+- **The organized-extraction cache re-extracts once.** Its fingerprint
+  carries `PDF_ENGINE_VERSION`, so the bump invalidates every cached record
+  instead of replaying a table row set the previous engine produced.
+
 ### Fix: first bot-review round on the branch diff
 
 - **The `.txt` report is always written.** A POSIX filename whose bytes the

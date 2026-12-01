@@ -34,7 +34,7 @@ batches are all handled.
 | Component | Requirement |
 |---|---|
 | Python | 3.11 or newer |
-| PyMuPDF | `==2.1` (required) |
+| PyMuPDF | `==2.2` (required) |
 | openpyxl | `==3.1.5` (optional — only the `.xlsx` workbook) |
 | Tesseract OCR | Optional — needed only for scanned (image-only) PDFs; 5.5.4+ recommended |
 
@@ -300,10 +300,13 @@ is not required.
   AGPL/commercial, so redistributing a combined work carries the AGPL obligations
   described there.
 - Security policy: [`SECURITY.md`](SECURITY.md).
-- PyMuPDF: **pinned to the fixed release**, `==2.1`. It carries the fix for
+- PyMuPDF: **pinned to the fixed release**, `==2.2`. It carries the fix for
   GHSA-434w-92hw-f2m3 / CVE-2026-82035 (a path traversal in the PyMuPDF **CLI**
   font path — `extract_objects()` in `src/__main__.py` — which this project
-  never imported anyway, and still does not). Moving to 2.0 required dropping
+  never imported anyway, and still does not). 2.2 (2026-11-25) is a linear
+  successor of 2.1 with the same dependency set and the same `>=3.11` floor,
+  and it fixes 2.0's `Table.extract()` decimal-point regression, which 2.1
+  still carried. Moving to 2.0 required dropping
   the Python 3.10 floor, since 3.10 reached end of life on 2026-10-01; see
   [`docs/adr/0004-python-311-floor.md`](docs/adr/0004-python-311-floor.md).
   The ONNX layout model 2.x imports is disabled at import: it makes
