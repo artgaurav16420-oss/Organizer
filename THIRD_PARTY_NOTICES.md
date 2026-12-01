@@ -3,7 +3,7 @@
 Informational notices for third-party components this project depends on or uses at
 runtime. Versions match `requirements.txt` / `requirements.lock`.
 
-## PyMuPDF 2.1
+## PyMuPDF 2.2
 
 - **License:** dual-licensed — AGPL-3.0-only **or** Artifex commercial license.
 - **Usage note (PyMuPDF's terms, not this repo's):** under PyMuPDF's own
@@ -16,11 +16,13 @@ runtime. Versions match `requirements.txt` / `requirements.lock`.
   holding a commercial license from Artifex.
 - **Security:** GHSA-434w-92hw-f2m3 / CVE-2026-82035 (path traversal in the
   font branch of `extract_objects()` in the CLI entry module) is fixed by
-  commit `b2c8f3a`, which first shipped in 2.0 and is contained in the 2.1
-  pin (verified 2026-11-19: the commit is an ancestor of the 2.1 tag). The
+  commit `b2c8f3a`, which first shipped in 2.0 and is contained in the 2.2
+  pin (verified 2026-12-01: the commit `b2c8f3a...2.2` compares "ahead" with
+  nothing behind, so the fix is an ancestor of the 2.2 tag, and the 2.2 tag's
+  `src/__main__.py` still strips both separators before writing). The
   library surface this project uses never imported that module, but the pin
   now names a fixed release, so the shipped artefact no longer carries the
-  advisory — and installing into an environment that has 2.1 no longer
+  advisory — and installing into an environment that has 2.2 no longer
   downgrades it.
 - **Still enforced:** this project never invokes the PyMuPDF CLI; pinned by
   `tests/test_no_dead_imports.py` (`test_no_pymupdf_cli_extract_objects_usage`),
@@ -31,15 +33,15 @@ runtime. Versions match `requirements.txt` / `requirements.lock`.
   `fermi_organizer/extraction.py` turns the model off at import (it clears the
   `_layout_enabled` switch, and the hook itself on releases that install one).
 
-## pymupdf4llm 2.1 and pymupdf_layout 2.1
+## pymupdf4llm 2.2 and pymupdf_layout 2.2
 
 - **License:** AGPL-3.0-only (Artifex), same terms as PyMuPDF above.
-- Transitive dependencies of PyMuPDF 2.1. `pymupdf4llm` provides Markdown
+- Transitive dependencies of PyMuPDF 2.2. `pymupdf4llm` provides Markdown
   extraction; `pymupdf_layout` bundles the ONNX layout model (disabled here).
 
 ## networkx 3.6.1
 
-- **License:** BSD-3-Clause. Transitive dependency of PyMuPDF 2.1.
+- **License:** BSD-3-Clause. Transitive dependency of PyMuPDF 2.2.
 
 ## numpy 2.4.6
 
@@ -49,20 +51,20 @@ runtime. Versions match `requirements.txt` / `requirements.lock`.
 
 ## onnxruntime 1.31.1
 
-- **License:** MIT. Transitive dependency of PyMuPDF 2.1; runs the layout model
+- **License:** MIT. Transitive dependency of PyMuPDF 2.2; runs the layout model
   that this project disables at import. The wheel is large (native runtime).
 
 ## pyyaml 6.0.3
 
-- **License:** MIT. Transitive dependency of PyMuPDF 2.1.
+- **License:** MIT. Transitive dependency of PyMuPDF 2.2.
 
 ## psutil 7.2.2
 
-- **License:** BSD-3-Clause. Transitive dependency of PyMuPDF 2.1.
+- **License:** BSD-3-Clause. Transitive dependency of PyMuPDF 2.2.
 
 ## tabulate 0.10.0
 
-- **License:** MIT. Transitive dependency of PyMuPDF 2.1.
+- **License:** MIT. Transitive dependency of PyMuPDF 2.2.
 
 ## flatbuffers 25.12.19
 
@@ -74,7 +76,7 @@ runtime. Versions match `requirements.txt` / `requirements.lock`.
 
 ## packaging 26.3
 
-- **License:** Apache-2.0 OR BSD-2-Clause. Transitive dependency of PyMuPDF 2.1.
+- **License:** Apache-2.0 OR BSD-2-Clause. Transitive dependency of PyMuPDF 2.2.
 
 ## openpyxl 3.1.5
 
