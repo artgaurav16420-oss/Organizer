@@ -19,6 +19,34 @@ All notable changes to the Fermi PDF organizer are recorded here.
 - **The organized-extraction cache re-extracts once.** Its fingerprint
   carries `PDF_ENGINE_VERSION`, so the bump invalidates every cached record
   instead of replaying a table row set the previous engine produced.
+### Dependencies: Tesseract floor 5.5.5
+
+- **The Tesseract floor is 5.5.5.** 5.5.5 (2026-11-26) inherits the eight
+  `.traineddata` fixes from 5.5.4 — the 5.5.x line is linear, `compare
+  5.5.4...5.5.5` is "ahead" with nothing behind — and fixes nine further
+  advisories published the same day (six high, three medium, all with
+  affected `<= 5.5.4`). Eight of those nine are triggered by crafted or
+  odd-geometry page images rather than a model file, which matters here
+  because every scanned page is rendered to a PNG and handed to Tesseract:
+  the old floor now names a build the advisories call vulnerable.
+  `README.md`, `THIRD_PARTY_NOTICES.md`, `.github/scripts/cve_watch.py` and
+  the startup warning move together.
+- **The startup warning names the floor, not a CVE batch.** It carried the
+  CVE-2026-88047..-88054 range, which goes stale with every advisory batch.
+  It now says the detected build is older than the current floor and points
+  at `THIRD_PARTY_NOTICES.md`.
+- **The cve-watch standing action covers both batches.** The filed issue no
+  longer asks only about "model-file advisories": it names the image-triggered
+  batch too, since those are the ones a drawing can reach.
+- **The OCR timeout claim is accurate.** `README.md` and the notices said the
+  OCR passes were "bounded by subprocess timeouts". The CLI calls are, but the
+  in-process `get_textpage_ocr` full-page pass runs in a daemon thread joined
+  with a 120 s timeout and then abandoned (Python cannot kill a thread), so
+  the run never hangs on it while the call itself may keep running.
+- **Two notice corrections.** The 2026-08 batch's publication date is
+  GitHub's 2026-08-25..-08-31 rather than a single 2026-09-10 date, and the
+  unconfirmed "up to CVSS 8.6" figure is gone (GitHub scores one of the eight
+  at 7.8 and leaves the rest unscored).
 
 ### Fix: first bot-review round on the branch diff
 

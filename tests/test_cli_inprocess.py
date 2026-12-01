@@ -383,17 +383,30 @@ def test_log_ocr_startup_enabled_with_version_and_old_warning(monkeypatch):
     monkeypatch.setattr(extraction.OCR, "enabled", True)
     monkeypatch.setattr(extraction.OCR, "ensure_tesseract", lambda: "/x/tesseract")
     monkeypatch.setattr(extraction.OCR, "tesseract_path", "/x/tesseract")
-    monkeypatch.setattr(extraction.OCR, "version", "5.5.3")
+    floor = cli_module._OCR_SECURITY_FLOOR
+    floor_txt = ".".join(str(part) for part in floor)
+    # Borrow from the field above when a component is 0: `5.5.0` minus one
+    # patch is `5.5.-1`, which the digit parse reads as 5.5.1 - above the
+    # floor, so no warning fires and the test would fail for the wrong reason.
+    if floor[2]:
+        below = f"{floor[0]}.{floor[1]}.{floor[2] - 1}"
+    elif floor[1]:
+        below = f"{floor[0]}.{floor[1] - 1}.99"
+    else:
+        below = f"{floor[0] - 1}.99.99"
+    monkeypatch.setattr(extraction.OCR, "version", below)
     cli_module._log_ocr_startup(logged.append)
-    assert logged[0] == "OCR: enabled (tesseract: /x/tesseract, v5.5.3)"
-    # 5.5.3 predates the .traineddata fixes: warn, never refuse (the
-    # advisories need a malicious local model, which the operator supplies).
-    assert "CVE-2026-88047..-88054" in logged[1]
+    assert logged[0] == f"OCR: enabled (tesseract: /x/tesseract, v{below})"
+    # Below the floor: warn, never refuse (the CLI OCR calls are
+    # subprocess-bounded). The message names the floor itself, so a CVE list
+    # embedded in it cannot go stale, and a constant bump without the message
+    # fails here.
+    assert f"older than v{floor_txt}" in logged[1]
 
     logged.clear()
-    monkeypatch.setattr(extraction.OCR, "version", "5.5.4")
+    monkeypatch.setattr(extraction.OCR, "version", floor_txt)
     cli_module._log_ocr_startup(logged.append)
-    assert logged == ["OCR: enabled (tesseract: /x/tesseract, v5.5.4)"]
+    assert logged == [f"OCR: enabled (tesseract: /x/tesseract, v{floor_txt})"]
 
     logged.clear()
     monkeypatch.setattr(extraction.OCR, "version", "4.1.0")

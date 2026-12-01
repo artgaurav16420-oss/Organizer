@@ -87,10 +87,11 @@ def _ocr_version_tuple(version):
     return tuple(int(p) for p in parts) if len(parts) == 3 else ()
 
 
-# First release containing the CVE-2026-88047..-88054 fixes
-# (THIRD_PARTY_NOTICES.md). A recommendation, not a refusal: the advisories
-# need a malicious local .traineddata, which the operator supplies.
-_OCR_SECURITY_FLOOR = (5, 5, 4)
+# First release containing every advisory batch recorded in
+# THIRD_PARTY_NOTICES.md: the 2026-08 model-file deserialization fixes, and
+# the 2026-11-26 batch (mostly image-triggered). A recommendation, not a
+# refusal: the CLI OCR calls are subprocess-bounded.
+_OCR_SECURITY_FLOOR = (5, 5, 5)
 
 
 def _log_ocr_startup(log):
@@ -103,9 +104,11 @@ def _log_ocr_startup(log):
             log(f"OCR: WARNING: tesseract v{major} is older than v5; "
                 "scanned-page accuracy may suffer")
         elif detected and detected < _OCR_SECURITY_FLOOR:
+            # Name the floor, not a batch: the advisory list changes with
+            # every release and a CVE range embedded here goes stale.
             log(f"OCR: WARNING: tesseract v{OCR.version} is older than "
-                "v5.5.4; it carries the CVE-2026-88047..-88054 "
-                ".traineddata advisories (see THIRD_PARTY_NOTICES.md)")
+                "v5.5.5; it carries known Tesseract security advisories "
+                "(see THIRD_PARTY_NOTICES.md)")
     else:
         reason = OCR.reason or "tesseract not found"
         log("OCR: disabled" if not OCR.enabled else

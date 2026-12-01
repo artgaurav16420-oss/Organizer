@@ -18,6 +18,7 @@ def test_tesseract_floor_in_sync():
     script = _read(".github/scripts/cve_watch.py")
     readme = _read("README.md")
     notices = _read("THIRD_PARTY_NOTICES.md")
+    cli = _read("fermi_organizer/cli.py")
 
     script_pin = re.search(r'TESS_PIN = "([^"]+)"', script).group(1)
     readme_floor = re.search(r"(\d+\.\d+\.\d+) or newer recommended",
@@ -25,6 +26,20 @@ def test_tesseract_floor_in_sync():
     notices_floor = re.search(r"(\d+\.\d+\.\d+)\+ recommended", notices).group(1)
 
     assert script_pin == readme_floor == notices_floor
+
+    # The startup warning carries the floor a second time, as a tuple and in
+    # the message it logs. Both are read here so a documentation bump cannot
+    # leave the warning telling operators about a floor that no longer holds.
+    cli_floor = re.search(r"_OCR_SECURITY_FLOOR = \((\d+), (\d+), (\d+)\)", cli)
+    assert cli_floor, "cli.py no longer defines _OCR_SECURITY_FLOOR"
+    assert ".".join(cli_floor.groups()) == script_pin, (
+        f"_OCR_SECURITY_FLOOR is {'.'.join(cli_floor.groups())}, "
+        f"TESS_PIN is {script_pin}")
+    warning = re.search(r'is older than "\s*\n\s*"v(\d+\.\d+\.\d+);', cli)
+    assert warning, "the startup warning no longer names a floor"
+    assert warning.group(1) == script_pin, (
+        f"the startup warning names v{warning.group(1)}, "
+        f"TESS_PIN is {script_pin}")
 
 
 def _pins(name, patterns):

@@ -95,23 +95,37 @@ runtime. Versions match `requirements.txt` / `requirements.lock`.
 - Optional at runtime: only needed for scanned (image-only) PDFs. Without it a
   scanned drawing is still placed when a readable parent's parts list names it;
   it is parked in `_orphans/` only when nothing readable defines its parent.
-  5.5.4+ recommended.
-- **Security:** eight advisories published 2026-09-10 for Tesseract **≤ 5.5.3**
-  (CVE-2026-88047 through CVE-2026-88054; up to CVSS 8.6 HIGH): memory-safety
-  flaws in legacy-model and LSTM `.traineddata` deserialization. Verified
+  5.5.5+ recommended.
+- **Security, 2026-08 batch:** eight advisories for Tesseract **≤ 5.5.3**
+  (CVE-2026-88047 through CVE-2026-88054, high severity): memory-safety flaws
+  in legacy-model and LSTM `.traineddata` deserialization. Verified
   2026-11-19: **all eight are fixed in 5.5.4** (published 2026-10-28) — each
   advisory's fix commit is an ancestor of the 5.5.4 tag, and the release notes
-  list the matching deserializer hardening. The floor is now 5.5.4. Scope here:
-  all eight trigger on a **malicious tessdata model file**, not on untrusted
-  PDFs or rendered images (the OCR child process only ever reads a locally
-  rendered PNG), and the CLI OCR invocations are subprocess-bounded (120/180 s
-  timeouts), so the threat model of this tool was never reached by feeding it
-  hostile drawings. (The separate in-process `get_textpage_ocr` full-page pass
-  is also bounded: it runs in a thread that is joined with
-  `OCR_INPROCESS_TIMEOUT_SEC` = 120 s, and a timeout is reported as an OCR issue
-  rather than hanging the run.)
+  list the matching deserializer hardening. These trigger on a **malicious
+  tessdata model file**, not on untrusted PDFs or rendered images.
+- **Security, 2026-11-26 batch:** nine further advisories, all published
+  2026-11-26 with affected **≤ 5.5.4** and patched **5.5.5** (six high, three
+  medium, GHSA-only so far: GHSA-9jw8-h38w-2m69, GHSA-5vh6-g6xj-pchc,
+  GHSA-f478-8362-67wj, GHSA-7wf8-58wx-cg2r, GHSA-2h39-p3c8-3vp6,
+  GHSA-fhxm-qh9p-wc39, GHSA-75cw-g97f-pg6w, GHSA-xwwv-9h8h-xx8h,
+  GHSA-fxpc-5x59-r9px). Eight of the nine are image-triggered rather than
+  model-file-only — zone and line-finder overruns, endless loops and integer
+  overflow on crafted or odd-geometry page images. Verified 2026-12-01:
+  **all nine are fixed in 5.5.5** (published 2026-11-26) — `compare
+  5.5.4...5.5.5` is "ahead" with nothing behind, so the 5.5.4 fixes are
+  inherited too, and the release notes say "fixes nine security advisories".
+- **The floor is 5.5.5.** Scope here: a hostile or merely unusual drawing is
+  now the plausible trigger for the 2026-11-26 batch, not only a planted
+  `.traineddata`. The CLI OCR invocations stay subprocess-bounded (120/180 s
+  timeouts) and one failed strip is retried rather than aborting the page.
+  The separate in-process `get_textpage_ocr` full-page pass is bounded
+  differently: it runs in a daemon thread that is joined with
+  `OCR_INPROCESS_TIMEOUT_SEC` = 120 s (plus a 2 s grace) and then abandoned if
+  still running, since a Python thread cannot be killed. The run never hangs
+  on it and the page is reported as an OCR issue, but the abandoned call can
+  keep consuming resources in the background until it finishes.
   - **Standing action:** re-check upstream releases; the floor tracks the
-    first release containing the eight patches.
+    first release containing both advisory batches.
 
 ## This project's own license
 
