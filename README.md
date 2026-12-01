@@ -55,13 +55,18 @@ pip install --require-hashes -r requirements.lock
 That is the install CI and the release wheel are tested against. `requirements.txt`
 is the human-edited source; `requirements.lock` is generated from it with
 `uv pip compile requirements.txt --generate-hashes -o requirements.lock` and pins
-the full transitive closure with SHA-256 hashes. Installing `requirements.txt`
-directly resolves pymupdf's eleven transitive dependencies unpinned, so use it
-only while changing a pin.
+the full transitive closure with SHA-256 hashes. Compile on a **Python 3.11**
+interpreter: resolving on 3.12 picks 3.12-only wheels and the hashed install then
+fails on the 3.11 CI leg. Installing `requirements.txt` directly resolves
+pymupdf's eleven transitive dependencies unpinned, so use it only while changing
+a pin.
 
 `pip install -e .` (or installing the built wheel) adds the `fermi-organize` console
 command; `python -m fermi_organizer.cli` runs from a repository checkout without any
-install.
+install. The workbook is optional: install the `[excel]` extra (`pip install -e ".[excel]"`
+from a checkout, or `pip install openpyxl` alongside an installed wheel) to get
+`openpyxl`; without it every run still places files and writes the `.txt` report, the
+workbook is skipped.
 
 ## Quick start
 
@@ -94,10 +99,10 @@ Without `--output` the tree is organized **in place**, in the input folder itsel
 |---|---|
 | `--output <dir>` | Organized tree target (default: the input folder itself — in-place). |
 | `--dry-run` | Print the plan without copying files. Still rebuilds the `.xlsx` workbook and its history sidecar, and writes the timestamped `.txt` report when the output folder existed when the run started; a missing `--output` folder is created for the workbook only. Always run this first. |
-| `--incremental` | Process only stems not already in the output tree, plus stored `_orphans/` (adoption). With nothing new to process the run stops after a zero-count summary and touches nothing. When the batch **has** new PDFs, existing organized folders stay in place but their **names are re-applied to this run's plan** — a folder you renamed by hand (or that older naming rules produced) is renamed back, and a folder whose planned parent changed is moved. A new revision still supersedes an old one. |
+| `--incremental` | Process only stems not already in the output tree, plus stored `_orphans/` (adoption). With nothing new to place the run stops after a zero-count summary; the only write on that path is retiring a stored `_orphans/` copy whose stem was just archived as an older parked revision. When the batch **has** new PDFs, existing organized folders stay in place but their **names are re-applied to this run's plan** — a folder you renamed by hand (or that older naming rules produced) is renamed back, and a folder whose planned parent changed is moved. A new revision still supersedes an old one. |
 | `--repair` | Re-apply the current decisions to an **existing** tree given as the positional folder (no source scan; rejects `--output`/`--incremental`/`--rekey-titleblock`). Renames folders to the current name plan, moves a folder onto its planned parent, adopts a drawing wrongly parked in `_orphans/`, promotes a `_superseded/` copy whose revision out-ranks the live drawing, and removes duplicate folders — deleting a folder only when every file in it has a byte-identical copy at a planned path. Places nothing that is absent from the tree. Read `--dry-run --repair` first: a hand-renamed or hand-moved folder is reverted. |
 | `--no-ocr` | Disable the OCR fallback for scanned PDFs. |
-| `--jobs N` | Parallel extraction workers (`0` = auto = CPU count, `1` = serial). |
+| `--jobs N` | Parallel extraction workers (`0` = auto = CPU count, `1` = serial, maximum 256; a larger value is a usage error). |
 | `--rekey-titleblock` | Trust the title block over the filename: re-key a misnamed **text-layer** PDF to its title-block drawing number (revision adopted, copied file renamed). Only when no drawing of that number already exists in the run; scanned (OCR) numbers never rename a file. |
 
 Input is scanned recursively — every `*.pdf` under the input folder counts, at any
@@ -129,14 +134,18 @@ Everything is written under the output folder:
 | `<Output>/_orphans/` | Drawings with no parent seen yet; a future incremental or repair run adopts them automatically when their parent arrives. |
 | `<Output>/organize_fermi_report.xlsx` | Live status workbook, rebuilt after every run (see sheets below). |
 | `<Output>/organize_fermi_pdfs_report_*.txt` | Full text log of each run, including missing BOM references and OCR recovery details. |
+| `<Output>/.fermi_organizer.lock` | Run lock, held for the duration of one run (see Known limits). |
+| `<Output>/.fermi_organizer_org_cache.json` | Extraction cache of already-organized PDFs (BOM/USED ON/NAME keyed by file size, mtime and ctime). Safe to delete; the next run re-extracts them. |
+| `<Output>/organize_fermi_report.xlsx.history.json` | Run-history sidecar for the workbook, preserved across rebuilds. |
 
 Workbook sheets: Dashboard, Missing (download list), CHK, Scanned (image-only PDFs
 read via OCR), Watermark, Orphans, Superseded, Roots (root drawings and their
-`USED ON`), USED ON check (BOM vs `USED ON` mismatches in both directions), Title
-block check (filename vs the drawing's own title block), Files, Run History.
+`USED ON`), Skipped roots (roots dropped by the fan-out cap), USED ON check (BOM vs
+`USED ON` mismatches in both directions), Title block check (filename vs the
+drawing's own title block), Files, Run History.
 
 The sheets that list drawings (Files, Orphans, Superseded, CHK, Scanned,
-Watermark, Roots, USED ON check, Title block check) link each row to its PDF, so
+Watermark, Roots, Skipped roots, USED ON check, Title block check) link each row to its PDF, so
 it can be opened straight from the workbook. A drawing stays plain text when no
 file in the tree carries its stem, or when the relative target would exceed
 Excel's 255-character hyperlink limit. Missing, Dashboard and Run History carry
@@ -195,8 +204,9 @@ directory once installed editable).
 - Always run `--dry-run` first and review the printed plan before executing.
 - Supersede swaps archive the old revision under `_superseded/` before replacing it in
   the tree; adopted files remain available under `_orphans/` until they are placed.
-- An interrupted run is safe to re-run: incremental mode leaves existing folders
-  alone, and a full re-run rebuilds the tree from the input PDFs.
+- An interrupted run is safe to re-run: every run rebuilds its plan from the input PDFs
+  and re-applies it, so a full re-run rebuilds the tree from the input PDFs and an
+  incremental re-run renames a live folder back to the plan when the batch has new PDFs.
 - One run per output folder at a time, enforced by `<output>/.fermi_organizer.lock`:
   a second concurrent run refuses with an error instead of racing the first
   (locks older than 2 h are stolen with a warning — a crashed run leaks its
@@ -243,7 +253,8 @@ directory once installed editable).
 - Over-cap fan-out (10,000 planned copies) skips the largest root assemblies
   instead of refusing the run: skipped roots are reported and never placed,
   while the rest of the tree is built (the CLI exits 2 so the skip is
-  noticed).
+  noticed). A second bound refuses the name/placement plan itself at 80,000
+  planned root-to-leaf paths (copy cap x 8); that also ends at exit 2.
 - Network-share output (SMB/NFS, lab drives) is not lock-safe: those filesystems
   do not reliably honor the exclusive-create the run lock depends on, so two
   runs against one shared output can both proceed. This includes mapped drive

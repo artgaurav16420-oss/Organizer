@@ -1,7 +1,9 @@
 # 4. Python 3.11 floor, and PyMuPDF 2.0 with it
 
 Date: 2026-10-27
-Status: Accepted
+Status: Accepted — pin amended to `pymupdf==2.2` (routine bumps 2.0 -> 2.1 ->
+2.2 after this record; the 2.0 requirement below and ADR 0003's advisory
+disposition are historical)
 
 ## Context
 
