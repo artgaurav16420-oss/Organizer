@@ -310,12 +310,13 @@ class _OcrContext:
         # tesseract`. An install reachable only through TESSERACT_EXE leaves
         # all three empty, so every OCR page failed with "No tessdata specified
         # and Tesseract is not installed" while this method already reported
-        # OCR as available. Export it the same way the common-dirs branch above
-        # does; a binary already resolvable on PATH needs nothing.
+        # OCR as available. Always go through the exporter, even when this
+        # directory is already on PATH: it also drops the prefix of an install
+        # an earlier detection exported, which would otherwise stay first on
+        # PATH and feed PyMuPDF a stale tesseract and tessdata. The prepend
+        # itself is idempotent (see _export_for_pymupdf).
         exe_dir = os.path.dirname(exe)
-        path_dirs = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
-        if exe_dir and not any(os.path.normcase(p) == os.path.normcase(exe_dir)
-                               for p in path_dirs):
+        if exe_dir:
             self._export_for_pymupdf(exe_dir)
             if os.path.isdir(os.path.join(exe_dir, "tessdata")):
                 self.install_dir = exe_dir

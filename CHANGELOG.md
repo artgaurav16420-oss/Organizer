@@ -4,6 +4,36 @@ All notable changes to the Fermi PDF organizer are recorded here.
 
 ## Unreleased
 
+### Fix: first bot-review round on the branch diff
+
+- **The `.txt` report is always written.** A POSIX filename whose bytes the
+  locale cannot decode reaches the log as lone surrogates (`os.fsdecode`),
+  and plain UTF-8 refuses to encode them: the write raised after placement
+  had already copied files, so the run exited with a tree and no report.
+  Undecodable characters are written as visible `\udcXX` escapes.
+- **A replaced tree copy is re-extracted.** The organized-extraction cache
+  keyed on size and mtime alone, so a restore that put both back replayed a
+  record describing different bytes. The key now also carries ctime (POSIX
+  inode change time, Windows creation time), and `ORG_CACHE_VERSION` moved
+  to 2, so the first delta after the upgrade re-extracts the tree once.
+- **A dry run logs the copy the real run makes.** After re-homing a child
+  folder under a superseding revision, the index was remapped even though a
+  dry run moves nothing: the second claimant of one child read a path that
+  exists only in the plan, refused it as unlistable, and the dry-run log
+  omitted the copy the real run performs.
+- **A whole-folder move refuses drawings the plan files elsewhere.** The
+  supersede move now carries only same-base same-sheet exports, so a
+  sibling sheet in the folder is not buried under a parent its plan never
+  names. Adoption compares the exact planned path instead of the planned
+  folder name (two drawings can share a name under different parents), and
+  a plan-aware move also checks PDFs nested below the folder rather than
+  trusting the tree "by construction".
+- **A stale Tesseract on PATH is replaced, not reused.** `ensure_tesseract`
+  returned early when the found install's directory was already first on
+  PATH, leaving a previously exported install's PATH and `TESSDATA_PREFIX`
+  in place, so PyMuPDF's in-process OCR could read the old binary and
+  tessdata. The export always runs now and drops the install it replaces.
+
 ### Fix: final review pass on the branch diff
 
 - **A repair promotes an archived sheet that has no live twin.** With the

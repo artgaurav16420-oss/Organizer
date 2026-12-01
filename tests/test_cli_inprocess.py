@@ -639,3 +639,16 @@ def test_control_char_name_is_escaped_in_report_and_workbook(
     assert "\x1b" not in capsys.readouterr().out
     # The workbook still gets built (a raw C0 byte would abort openpyxl).
     assert (out / "organize_fermi_report.xlsx").is_file()
+
+
+def test_write_report_survives_an_undecodable_filename_byte(tmp_path):
+    # POSIX hands back a filename whose bytes the locale cannot decode as lone
+    # surrogates (os.fsdecode). UTF-8 refuses to encode them, so the plain
+    # write raised after placement had already copied files and the run exited
+    # without a report. backslashreplace makes the report always writable.
+    report = tmp_path / "organize_fermi_pdfs_report.txt"
+    cli_module._write_report(report, ["ok line", "bad \udcff name"])
+
+    # Valid UTF-8: the surrogate is rendered as a visible escape, not dropped.
+    assert report.read_bytes().decode("utf-8").splitlines() == [
+        "ok line", "bad \\udcff name"]

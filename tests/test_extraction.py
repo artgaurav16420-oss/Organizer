@@ -1239,6 +1239,45 @@ def test_export_for_pymupdf_switch_drops_stale_prefix(monkeypatch, tmp_path):
     assert os.environ["TESSDATA_PREFIX"] == str(b / "tessdata")
 
 
+def test_ensure_tesseract_exports_even_when_the_install_is_already_on_path(
+        tmp_path, monkeypatch):
+    # FIX: an earlier detection can export install A; a later one that finds
+    # install B already on PATH used to skip the exporter entirely, so A's
+    # prefix stayed first on PATH and TESSDATA_PREFIX kept A's tessdata -
+    # PyMuPDF then OCR'd with the stale binary.
+    import os
+
+    a = tmp_path / "A"
+    b = tmp_path / "B"
+    a_real = os.path.realpath(str(a))
+    b_real = os.path.realpath(str(b))
+    for d in (a, b):
+        (d / "tessdata").mkdir(parents=True)
+        (d / "tesseract.exe").write_bytes(b"fake tesseract binary")
+    monkeypatch.setenv("TESSERACT_EXE", str(b / "tesseract.exe"))
+    # B is reachable on PATH already - the branch that used to skip the export.
+    monkeypatch.setenv("PATH", os.pathsep.join([a_real, b_real]))
+    monkeypatch.delenv("TESSDATA_PREFIX", raising=False)
+
+    class _Proc:
+        stdout = b"tesseract 5.5.4"
+        stderr = b""
+        returncode = 0
+
+    monkeypatch.setattr(extraction.subprocess, "run", lambda *a, **k: _Proc())
+    ocr = extraction._OcrContext()
+    ocr.reset(enabled=True)
+    # Install A was exported by an earlier detection in this process.
+    ocr._export_for_pymupdf(a_real)
+    assert os.environ["PATH"].split(os.pathsep)[0] == a_real
+
+    assert ocr.ensure_tesseract() is not None
+    parts = os.environ["PATH"].split(os.pathsep)
+    assert os.path.normcase(parts[0]) == os.path.normcase(b_real)
+    assert os.path.normcase(ocr._exported_dir) == os.path.normcase(b_real)
+    assert os.environ["TESSDATA_PREFIX"] == os.path.join(b_real, "tessdata")
+
+
 def test_ensure_tesseract_exe_only_install_is_exported_for_pymupdf(tmp_path,
                                                                   monkeypatch):
     # HIGH: an install reachable only through TESSERACT_EXE was never exported

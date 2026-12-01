@@ -274,7 +274,7 @@ def _write_artifacts(ctx, args, output, report_path, run_time, log, log_lines,
 
     if had_tree:
         try:
-            report_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+            _write_report(report_path, log_lines)
             log(f"  Report saved to:     {report_path}")
         except OSError as e:
             log(f"  WARNING: report not saved ({report_path}): {e}")
@@ -312,6 +312,20 @@ def _escape_char(match):
     """Render one matched character as a \\xNN or \\uNNNN escape."""
     ch = match.group()
     return "\\u%04x" % ord(ch) if ord(ch) > 0xff else "\\x%02x" % ord(ch)
+
+
+def _write_report(report_path, log_lines):
+    """Write the .txt report as UTF-8, escaping undecodable filename bytes.
+
+    `_console_safe` only degrades the console line. On POSIX a filename with
+    bytes the locale cannot decode reaches the log as lone surrogates
+    (os.fsdecode), which plain UTF-8 refuses to encode - the write raised
+    after placement had already copied files. `backslashreplace` renders them
+    as visible \\udcXX escapes, so the report is always written and stays valid
+    UTF-8. OSError still propagates to the caller's warning.
+    """
+    report_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8",
+                           errors="backslashreplace")
 
 
 def _console_safe(msg, stream=None):

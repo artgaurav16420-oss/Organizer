@@ -1154,7 +1154,7 @@ def find_latest_report(folder):
     return reports[-1] if reports else None
 
 
-def folder_foreign_pdfs(folder, stem, co_resident=None):
+def folder_foreign_pdfs(folder, stem, co_resident=None, nested_elsewhere=None):
     """PDFs directly in `folder` that belong to a different drawing than `stem`.
 
     `co_resident(found)` decides whether another PDF's stem may share this
@@ -1163,15 +1163,22 @@ def folder_foreign_pdfs(folder, stem, co_resident=None):
     share a folder by plan, and the default is only reached by a caller that
     moves the folder whole without renaming it. A PDF of another drawing makes
     the folder shared (NAME/revision collision in placement, hand-made input
-    trees); moving it would relocate unrelated files. Nested entries are
-    always this stem's descendants by construction.
+    trees); moving it would relocate unrelated files.
+
+    Entries below `folder` are this stem's own descendants by construction in
+    a tree this tool built, so they are not scanned by default. A hand-made
+    nested tree is the exception: `nested_elsewhere(found)` lets a plan-aware
+    caller flag a nested PDF whose stem the plan files outside the destination
+    (see `_planned_elsewhere`). A caller without a plan passes nothing and
+    keeps the by-construction rule.
 
     A caller that renames or re-homes the folder knows the plan and passes a
     stricter predicate: a sheet set does NOT share a folder (`F10126106___DWG1`
     and `___DWG2` have different names), so a sibling sheet is a different
     drawing's file here and would be buried by the move. `reconcile_tree` and
     `normalize_folder_names` pass "the plan puts it in this same folder".
-    Returns None when the folder cannot be listed (caller must fail safe).
+    Returns None when the folder or its subtree cannot be listed (caller must
+    fail safe).
     """
     base = stem.split("_")[0]
     try:
@@ -1193,6 +1200,49 @@ def folder_foreign_pdfs(folder, stem, co_resident=None):
                     else found.split("_")[0] == base))
         if not same:
             foreign.append(p)
+    if nested_elsewhere is not None:
+        nested = _nested_foreign_pdfs(folder, nested_elsewhere)
+        if nested is None:
+            return None
+        foreign.extend(nested)
+    return foreign
+
+
+def _nested_pdf_paths(folder):
+    """Every PDF strictly below `folder`, or None when the walk fails.
+
+    os.walk with followlinks=False: a directory link is not descended, so a
+    hand-made tree cannot loop or reach outside `folder`. Failures are raised
+    (os.walk swallows them by default) and reported as None.
+    """
+    def _raise(err):
+        raise err
+
+    root = _native(folder)
+    out = []
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root, followlinks=False,
+                                                     onerror=_raise):
+            if os.path.normcase(dirpath) == os.path.normcase(root):
+                continue
+            for name in filenames:
+                if name.lower().endswith(".pdf"):
+                    out.append(Path(dirpath) / name)
+    except OSError:
+        return None
+    return out
+
+
+def _nested_foreign_pdfs(folder, elsewhere):
+    """Nested PDFs of `folder` whose stem `elsewhere(stem)` flags; None on error."""
+    paths = _nested_pdf_paths(folder)
+    if paths is None:
+        return None
+    foreign = []
+    for p in paths:
+        found = canonical_stem(p.stem)
+        if not found or elsewhere(found):
+            foreign.append(p)
     return foreign
 
 
@@ -1206,6 +1256,23 @@ def _planned_here(planned, output, target):
     def co_resident(s):
         return any(output.joinpath(*rel) == target for rel in planned.get(s, ()))
     return co_resident
+
+
+def _planned_elsewhere(planned, output, target):
+    """Predicate: `s` is planned somewhere the move into `target` leaves behind.
+
+    The nested-file rule of a whole-folder move. A stem the plan does not list
+    at all is trusted - the plan cannot prove it belongs elsewhere - while a
+    stem planned entirely outside `target`'s subtree is another drawing's
+    file, and carrying it would bury it under a folder its plan never names.
+    """
+    def elsewhere(s):
+        lives = planned.get(s)
+        if not lives:
+            return False
+        return not any(output.joinpath(*rel).is_relative_to(target)
+                       for rel in lives)
+    return elsewhere
 
 
 def _same_bytes(a, b):
@@ -1887,7 +1954,13 @@ def _move_folder(stem, folder, target, output, dry_run, log, moved_dirs,
     if source is not None:
         co_resident = (_planned_here(planned, output, target)
                        if planned is not None else None)
-        foreign = folder_foreign_pdfs(source, stem, co_resident)
+        foreign = folder_foreign_pdfs(
+            source, stem, co_resident,
+            # A nested tree is this drawing's by construction only for a tree
+            # this tool built. With a plan, a nested PDF it files elsewhere is
+            # another drawing's file and the move would bury it.
+            _planned_elsewhere(planned, output, target)
+            if planned is not None else None)
         if foreign is None:
             log(f"  WARNING: {stem}: could not list folder, refusing move "
                 f"(manual review): {folder.relative_to(output)}")

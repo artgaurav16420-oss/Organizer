@@ -46,6 +46,8 @@ from .fsops import (
     refuse_linked_target,
     _native,
     _native_tree,
+    _planned_elsewhere,
+    _planned_here,
     _same_bytes,
     _staged_copy,
     abandon_run_lock,
@@ -119,7 +121,7 @@ _REPAIR_STAGING_PREFIX = "fermi_repair_"
 # fingerprint also carries the OCR mode and availability, the Tesseract and
 # PyMuPDF versions and a digest of every module whose code shapes a record.
 ORG_CACHE_NAME = ".fermi_organizer_org_cache.json"
-ORG_CACHE_VERSION = 1
+ORG_CACHE_VERSION = 2
 
 
 def _extraction_digest():
@@ -850,7 +852,14 @@ def _org_cache_fingerprint():
 
 
 def _org_cache_key(pdf):
-    """(size, mtime_ns) identity of one tree copy, or None when unstat-able.
+    """(size, mtime_ns, ctime_ns) identity of one tree copy, or None.
+
+    ctime is in the key because size and mtime alone miss a replacement that
+    preserves both (a timestamp-preserving restore): on POSIX ctime is the
+    inode's change time, which no user-space tool sets back, and on Windows it
+    is the creation time of the new file. A content hash would be identity,
+    but it reads every tree PDF on every run, which is the cost this cache
+    exists to avoid.
 
     None, not a guess: a file this run cannot stat is re-extracted rather than
     matched against a record that may describe different bytes.
@@ -859,7 +868,7 @@ def _org_cache_key(pdf):
         st = os.stat(_native(pdf))
     except OSError:
         return None
-    return [st.st_size, st.st_mtime_ns]
+    return [st.st_size, st.st_mtime_ns, st.st_ctime_ns]
 
 
 def _org_cache_load(output, log):
@@ -1126,16 +1135,20 @@ def _swap_revision_files(old_paths, new_pdf, sup_dir, output, dry_run, log,
     return moved, copies
 
 
-def _shared_folder_blocks_move(c, child_folder, output, log, co_resident=None):
+def _shared_folder_blocks_move(c, child_folder, output, log, co_resident=None,
+                               nested_elsewhere=None):
     """True when `child_folder` holds another drawing's PDF or is unlistable.
 
     Moving a shared folder would relocate files unrelated to the move, so the
     move is refused with a manual-review warning (fail safe). `co_resident`
-    narrows what counts as another drawing (see `folder_foreign_pdfs`): an
-    adoption knows the planned name and passes it, so a sibling sheet of the
-    same base is not mistaken for this one. The supersede move keeps the
-    folder's own name and moves it whole, so there the base decides."""
-    foreign = folder_foreign_pdfs(child_folder, c, co_resident)
+    narrows what counts as another drawing (see `folder_foreign_pdfs`): a
+    caller with a plan passes "the plan puts it in this destination", so a
+    sibling sheet of the same base (or a same-NAME folder under another
+    parent) is not mistaken for this one. The supersede move keeps the
+    folder's own name and moves it whole, so there the same-base-same-sheet
+    rule decides. `nested_elsewhere` extends the check below the folder for a
+    plan-aware caller."""
+    foreign = folder_foreign_pdfs(child_folder, c, co_resident, nested_elsewhere)
     if foreign is None:
         log(f"  WARNING: {c}: could not list folder, skipping move "
             f"(manual review): {child_folder.relative_to(output)}")
@@ -1182,7 +1195,17 @@ def _move_children_under_superseding(swapped, organized, org_boms, org_stems,
                 child_folder = pick_shallowest(child_paths).parent
                 if child_folder == s_folder or child_folder.is_relative_to(s_folder):
                     continue
-                if _shared_folder_blocks_move(c, child_folder, output, log):
+                if _shared_folder_blocks_move(
+                        c, child_folder, output, log,
+                        # Same base and same sheet: only the drawing's own
+                        # revision exports may ride along. A sibling sheet of
+                        # the same base is a distinct live drawing, and the
+                        # plan gives each sheet its own folder, so carrying it
+                        # under this parent would move it off-plan.
+                        co_resident=lambda other, c=c: (other.split("_")[0]
+                                                        == c.split("_")[0]
+                                                        and sheet_token(other)
+                                                        == sheet_token(c))):
                     continue
                 target_path = s_folder / child_folder.name
                 if _exists(target_path):
@@ -1247,12 +1270,19 @@ def _move_children_under_superseding(swapped, organized, org_boms, org_stems,
                     log(f"  moved: {child_folder.relative_to(output)} -> {target_path.relative_to(output)}")
                 moved_dirs[child_folder] = target_path
                 claimed.add(c)
-                # The index now describes the tree as it is: two sheets of one
-                # revision swapping in the same run both claim this child, and
-                # the second claim must see the relocated folder rather than
-                # refuse the move against a path that no longer exists.
-                organized[c] = [target_path / p.relative_to(child_folder)
-                                for p in child_paths]
+                if not dry_run:
+                    # The index now describes the tree as it is: two sheets of
+                    # one revision swapping in the same run both claim this
+                    # child, and the second claim must see the relocated folder
+                    # rather than refuse the move against a path that no longer
+                    # exists. A dry run moved nothing, so it keeps the on-disk
+                    # path: the second claimant then lists the folder that is
+                    # still there and takes the copy branch, exactly as the
+                    # real run does - remapping here would point it at a path
+                    # that exists only in the plan, read as unlistable, and
+                    # hide the copy from the dry-run log.
+                    organized[c] = [target_path / p.relative_to(child_folder)
+                                    for p in child_paths]
                 moves += 1
     return moves, copies
 
@@ -1503,7 +1533,8 @@ def normalize_folder_names(organized, folder_names, output, dry_run, log, moved_
 
 
 def _adopt_one_org_child(c, target_folder, organized, moved_dirs, output,
-                         dry_run, log, lock=None, folder_names=None):
+                         dry_run, log, lock=None, folder_names=None,
+                         planned=None):
     """Adopt one organized child under target_folder; returns (copies, moves).
 
     Top-level folders are re-homed (moved, so no stale root is left behind;
@@ -1511,6 +1542,12 @@ def _adopt_one_org_child(c, target_folder, organized, moved_dirs, output,
     Nested folders are copied via _copy_org_child_tree (shared sources land
     whole). Later claimants resolve the new home through moved_dirs. The
     destination folder is named from this run's plan (see _copy_org_child_tree).
+
+    `planned` (graph.planned_paths) makes the shared-folder guard exact: a
+    file rides along only when the plan puts it in this destination, for a
+    direct sibling and for a nested one alike. Without it the guard falls
+    back to the planned folder name, which cannot tell two same-NAME folders
+    under different parents apart.
     """
     child_paths = organized.get(c, [])
     if not child_paths:
@@ -1548,10 +1585,19 @@ def _adopt_one_org_child(c, target_folder, organized, moved_dirs, output,
         # folder is left behind. Later claimants copy from the new home
         # via the relocation tracking above.
         co_resident = None
-        if folder_names is not None:
+        if planned is not None:
+            # Exact: the sibling must be planned into THIS folder path. Two
+            # drawings can share a folder NAME under different parents
+            # (colliding descriptions), and a name match alone would carry
+            # the other drawing's folder along.
+            co_resident = _planned_here(planned, output, target_path)
+        elif folder_names is not None:
             co_resident = (
                 lambda other, n=target_path.name: folder_names.get(other) == n)
-        if _shared_folder_blocks_move(c, current, output, log, co_resident):
+        if _shared_folder_blocks_move(c, current, output, log, co_resident,
+                                      _planned_elsewhere(planned, output,
+                                                         target_path)
+                                      if planned is not None else None):
             return 0, 0
         source = live_source(current, moved_dirs)
         longest = longest_dest_path(target_path, source) if source is not None else None
@@ -1585,7 +1631,8 @@ def _adopt_one_org_child(c, target_folder, organized, moved_dirs, output,
 
 def _adopt_org_children_below(starts, new_children, org_children_of,
                               folder_names, names_of, organized, moved_dirs,
-                              output, dry_run, log, skip=(), lock=None):
+                              output, dry_run, log, skip=(), lock=None,
+                              planned=None):
     """Adopt already-organized children under new non-root parents;
     returns (copies, moves).
 
@@ -1627,7 +1674,8 @@ def _adopt_org_children_below(starts, new_children, org_children_of,
                     _c, _m = _adopt_one_org_child(c, folder, organized,
                                                   moved_dirs, output,
                                                   dry_run, log, lock=lock,
-                                                  folder_names=folder_names)
+                                                  folder_names=folder_names,
+                                                  planned=planned)
                     total += _c
                     total_moves += _m
             for ch in sorted(new_children.get(s, ())):
@@ -1783,7 +1831,7 @@ def _place_subassembly_of(R, P, org_par, new_children, new_index, new_names,
                            base, output, dry_run, log, org_children_of,
                            organized, moved_dirs, renames=None, lock=None,
                            folder_names=None, placed_out=None, failed_out=None,
-                           copied_out=None):
+                           copied_out=None, planned=None):
     """R is a sub-assembly of organized part(s) P; place under P.
 
     Returns (copies, moves). `placed_out`, when given, receives R once a copy
@@ -1801,7 +1849,8 @@ def _place_subassembly_of(R, P, org_par, new_children, new_index, new_names,
     own = base / (fn.get(R) or folder_name_for(R, new_names))
     _c, _m = _adopt_org_children_below(
         {R: own}, new_children, org_children_of, fn, new_names,
-        organized, moved_dirs, output, dry_run, log, lock=lock)
+        organized, moved_dirs, output, dry_run, log, lock=lock,
+        planned=planned)
     return placed + _c, _m
 
 
@@ -1810,7 +1859,7 @@ def _place_above_organized_children(R, org_child, new_children, new_index, new_n
                                     org_children_of,
                                     renames=None, lock=None, folder_names=None,
                                     placed_out=None, failed_out=None,
-                                    copied_out=None):
+                                    copied_out=None, planned=None):
     """R is a higher-level assembly referencing organized part(s): create its
     folder, adopt the organized child folders under it, then place R's subtree.
     Mutates moved_dirs; returns (copies, moves).
@@ -1841,7 +1890,8 @@ def _place_above_organized_children(R, org_child, new_children, new_index, new_n
     for c in (org_child if can_move else (())):
         _c, _m = _adopt_one_org_child(c, target_folder, organized,
                                       moved_dirs, output, dry_run, log,
-                                      lock=lock, folder_names=fn)
+                                      lock=lock, folder_names=fn,
+                                      planned=planned)
         copies += _c
         moves += _m
     copies += place_files(new_children, [R], new_index, output, dry_run, log, new_names, fn,
@@ -1849,7 +1899,8 @@ def _place_above_organized_children(R, org_child, new_children, new_index, new_n
                           failed_out=failed_out, copied_out=copied_out)
     _c, _m = _adopt_org_children_below(
         {R: target_folder}, new_children, org_children_of, fn, new_names,
-        organized, moved_dirs, output, dry_run, log, skip={R}, lock=lock)
+        organized, moved_dirs, output, dry_run, log, skip={R}, lock=lock,
+        planned=planned)
     copies += _c
     moves += _m
     return copies, moves
@@ -1860,7 +1911,7 @@ def _place_standalone_new_root(R, new_children, new_index, new_names,
                                organized, moved_dirs,
                                renames=None, lock=None, folder_names=None,
                                placed_out=None, failed_out=None,
-                               copied_out=None):
+                               copied_out=None, planned=None):
     """Standalone new root with a BOM/children -> new root folder.
 
     Returns (copies, moves). `placed_out`, when given, receives R once
@@ -1875,7 +1926,8 @@ def _place_standalone_new_root(R, new_children, new_index, new_names,
     own = output / (fn.get(R) or folder_name_for(R, new_names))
     _c, _m = _adopt_org_children_below(
         {R: own}, new_children, org_children_of, fn, new_names,
-        organized, moved_dirs, output, dry_run, log, lock=lock)
+        organized, moved_dirs, output, dry_run, log, lock=lock,
+        planned=planned)
     return placed + _c, _m
 
 
@@ -2812,7 +2864,7 @@ def _incremental_place(new_stems, new_parents, org_parents_of, org_children_of,
                        log, rekeyed, total_copies, total_moves, lock=None,
                        folder_names=None, orphans_parked=None,
                        placed_roots_out=None, failed_out=None,
-                       copied_out=None):
+                       copied_out=None, planned=None):
     """Placement decisions for the parentless new stems (the placement worklist).
 
     Returns (worklist, copies, moves, placement_refused, skipped_roots), where
@@ -2834,7 +2886,9 @@ def _incremental_place(new_stems, new_parents, org_parents_of, org_children_of,
     too (every copy met a guard), exactly as full mode reports it.
     `orphans_parked`, when given, receives the standalone roots stored in
     _orphans/ (or that would be, in dry-run), so the Unplaced report does not
-    call a parked copy missing from the tree.
+    call a parked copy missing from the tree. `planned` is graph.planned_paths
+    over the same merged graph; organized-child adoption uses it to decide
+    co-residency by exact planned path instead of folder name.
     `placed_roots_out`, when given, receives every stem place_files copied for
     (its hook). The caller reports only roots this set holds as top-level
     assemblies, so a root whose every copy met a guard never names a folder
@@ -2897,7 +2951,8 @@ def _incremental_place(new_stems, new_parents, org_parents_of, org_children_of,
                                                renames=renames, lock=lock,
                                                folder_names=folder_names,
                                                placed_out=placed_roots,
-                                               failed_out=failed_out, copied_out=copied_out)
+                                               failed_out=failed_out, copied_out=copied_out,
+                                               planned=planned)
                 total_copies += _c
                 total_moves += _m
                 # Only R's own copy sits directly under P (P/fn[R]); every
@@ -2913,7 +2968,8 @@ def _incremental_place(new_stems, new_parents, org_parents_of, org_children_of,
                                                             renames=renames, lock=lock,
                                                             folder_names=folder_names,
                                                             placed_out=placed_roots,
-                                                            failed_out=failed_out, copied_out=copied_out)
+                                                            failed_out=failed_out, copied_out=copied_out,
+                                                            planned=planned)
             total_copies += copies
             total_moves += moves
         elif not (new_boms.get(R) or new_children.get(R)):
@@ -2931,7 +2987,8 @@ def _incremental_place(new_stems, new_parents, org_parents_of, org_children_of,
                                                    renames=renames, lock=lock,
                                                    folder_names=folder_names,
                                                    placed_out=placed_roots,
-                                                   failed_out=failed_out, copied_out=copied_out)
+                                                   failed_out=failed_out, copied_out=copied_out,
+                                                   planned=planned)
             total_copies += _c
             total_moves += _m
     # Cross-batch claimant symmetry. A stem that arrives together with its own
@@ -2957,7 +3014,8 @@ def _incremental_place(new_stems, new_parents, org_parents_of, org_children_of,
                                            renames=renames, lock=lock,
                                            folder_names=folder_names,
                                            placed_out=placed_roots,
-                                           failed_out=failed_out, copied_out=copied_out)
+                                           failed_out=failed_out, copied_out=copied_out,
+                                           planned=planned)
             total_copies += _c
             total_moves += _m
     if kept and not placed_roots:
@@ -3358,6 +3416,18 @@ def _run_delta_inner(folder, output, dry_run, log, jobs=0, rekey=False,
     # Copied anywhere across the separate per-claimant place_files calls, so a
     # failure one call recorded is dropped once another call wrote the stem.
     copied_stems: set = set()
+    # Planned path of every stem, for the adoption move's shared-folder guard:
+    # a file may ride along only when the plan puts it in the destination, and
+    # a folder NAME is not the plan (two drawings can share one under
+    # different parents). The same walk and bound as plan_folder_names, so a
+    # name plan that exists has its paths; a failure leaves it None and the
+    # guard falls back to the name rule.
+    planned = None
+    if folder_names is not None:
+        try:
+            planned = planned_paths(merged_children, reported_roots, folder_names)
+        except PlacementPlanTooLarge:
+            planned = None
     if folder_names is not None:
         (worklist, total_copies, total_moves, place_refused,
          skipped) = _incremental_place(
@@ -3367,7 +3437,8 @@ def _run_delta_inner(folder, output, dry_run, log, jobs=0, rekey=False,
             lock=lock, folder_names=folder_names,
             orphans_parked=orphans_parked,
             placed_roots_out=placed_root_list,
-            failed_out=failed_stems, copied_out=copied_stems)
+            failed_out=failed_stems, copied_out=copied_stems,
+            planned=planned)
     else:
         worklist, place_refused, skipped = [], True, []
     # Reported roots use the SAME rule and scope as full mode: every stem of

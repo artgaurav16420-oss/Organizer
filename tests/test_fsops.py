@@ -2719,3 +2719,33 @@ def test_run_lock_uncreatable_output_raises_lock_unavailable(tmp_path, monkeypat
     monkeypatch.setattr(fsops.os, "makedirs", boom)
     with pytest.raises(LockUnavailableError):
         acquire_run_lock(tmp_path / "uncreatable", False, lambda m: None)
+
+
+def test_move_folder_refuses_a_nested_pdf_the_plan_files_elsewhere(tmp_path):
+    # A nested tree is this drawing's by construction only for a tree this
+    # tool built. With a plan, a nested PDF the plan files outside the
+    # destination is another drawing's file, and the move would bury it under
+    # a folder its plan never names.
+    out = tmp_path / "out"
+    folder = out / "F10126106 PARENT PART"
+    child = folder / "F10126107 CHILD PART"
+    child.mkdir(parents=True)
+    (folder / "F10126106.pdf").write_bytes(b"parent")
+    (child / "F10126107.pdf").write_bytes(b"child")
+    target = out / "F10126106 RENAMED PART"
+    planned = {
+        "F10126106": [("F10126106 RENAMED PART",)],
+        # The plan files the child under a different parent entirely.
+        "F10126107": [("OtherParent", "F10126107 CHILD PART")],
+    }
+
+    logged = []
+    moved = {}
+    assert fsops._move_folder("F10126106", folder, target, out, False,
+                              logged.append, moved, {}, None,
+                              planned=planned) is False
+
+    assert folder.is_dir()
+    assert not target.exists()
+    assert moved == {}
+    assert "folder shared with F10126107.pdf" in "\n".join(logged)

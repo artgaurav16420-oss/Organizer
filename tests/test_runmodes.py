@@ -3703,3 +3703,101 @@ def test_organized_cache_rejects_a_malformed_ocr_record(tmp_path, make_pdf):
     logged = []
     run_incremental(in_dir, out, False, logged.append, jobs=1)
     assert any("re-extracting" in line for line in logged), logged
+
+
+def test_org_cache_key_sees_a_same_stat_replacement(tmp_path):
+    # A restore that puts the old size and mtime back is invisible to
+    # (size, mtime). The key also carries ctime, which no user-space tool sets
+    # back (POSIX inode change time, Windows creation time of the replaced
+    # file), so the stale record cannot win.
+    import os as _os
+    import time as _time
+
+    pdf = tmp_path / "F10126106.pdf"
+    pdf.write_bytes(b"%PDF-1.4 old")
+    before = runmodes._org_cache_key(pdf)
+    st = _os.stat(pdf)
+    # Windows creation times advance with the system clock tick (~15.6 ms):
+    # two files written back to back can share one, so wait for the next.
+    _time.sleep(0.06)
+    staging = tmp_path / "replacement.pdf"
+    staging.write_bytes(b"%PDF-1.4 new")
+    _os.utime(staging, ns=(st.st_atime_ns, st.st_mtime_ns))
+    _os.replace(staging, pdf)
+    after = runmodes._org_cache_key(pdf)
+
+    # Size and mtime alone cannot tell these files apart...
+    assert after[:2] == before[:2]
+    # ...and ctime does, so the record is a miss and the copy is re-extracted.
+    assert after != before
+
+
+def test_incremental_dry_run_second_superseder_copies_the_child(tmp_path,
+                                                                make_pdf):
+    # Two superseding revisions list one child the tree holds once, under a
+    # third parent. Nothing moves in a dry run, so the second claimant must
+    # still see the child where it is and log the copy it will make.
+    # Remapping the index to the plan's path made it read as unlistable and
+    # silently dropped the copy.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126105.pdf", [
+        "FERMI PART LIST", "F10126150 SHARED PART", "NAME", "Parent P"])
+    # Two roots, so each has an organized folder for its revision to replace.
+    make_pdf(in_dir / "F10126106.pdf", [
+        "FERMI PART LIST", "F10126160 OTHER PART", "NAME", "Parent A"])
+    make_pdf(in_dir / "F10126107.pdf", [
+        "FERMI PART LIST", "F10126160 OTHER PART", "NAME", "Parent B"])
+    make_pdf(in_dir / "F10126150.pdf", ["NAME", "Shared part"])
+    make_pdf(in_dir / "F10126160.pdf", ["NAME", "Other part"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    assert (out / "F10126105 Parent P" / "F10126150 Shared part"
+            / "F10126150.pdf").is_file()
+
+    make_pdf(in_dir / "F10126106_B.pdf", [
+        "FERMI PART LIST", "F10126150 SHARED PART", "NAME", "Parent A rev B"])
+    make_pdf(in_dir / "F10126107_B.pdf", [
+        "FERMI PART LIST", "F10126150 SHARED PART", "NAME", "Parent B rev B"])
+
+    logged = []
+    run_incremental(in_dir, out, True, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    assert "supersedes organized F10126106" in text, text
+    assert "could not list folder" not in text, text
+    assert any(line.startswith("  [DRY-RUN] copy")
+               and "F10126150 Shared part" in line
+               for line in logged), text
+
+
+def test_supersede_move_refuses_a_folder_holding_a_sibling_sheet(tmp_path,
+                                                                 make_pdf):
+    # A hand-made tree can hold two sheets of one base in one folder. ___DWG2
+    # is a distinct live drawing, and the plan gives each sheet its own
+    # folder: carrying it under this parent would move it off-plan.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126105.pdf", [
+        "FERMI PART LIST", "F10126150 SHARED PART", "NAME", "Parent P"])
+    make_pdf(in_dir / "F10126106.pdf", [
+        "FERMI PART LIST", "F10126160 OTHER PART", "NAME", "Parent A"])
+    make_pdf(in_dir / "F10126150.pdf", ["NAME", "Shared part"])
+    make_pdf(in_dir / "F10126160.pdf", ["NAME", "Other part"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+
+    child_folder = out / "F10126105 Parent P" / "F10126150 Shared part"
+    make_pdf(child_folder / "F10126150___DWG2.pdf", ["NAME", "Shared part"])
+
+    make_pdf(in_dir / "F10126106_B.pdf", [
+        "FERMI PART LIST", "F10126150 SHARED PART", "NAME", "Parent A rev B"])
+    logged = []
+    run_incremental(in_dir, out, True, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    assert "supersedes organized F10126106" in text, text
+    assert "folder shared with F10126150___DWG2.pdf" in text, text
+    assert not any(line.startswith("  [DRY-RUN] move")
+                   and "F10126150 Shared part" in line
+                   for line in logged), text
