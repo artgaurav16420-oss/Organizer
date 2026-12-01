@@ -7,7 +7,7 @@ report. These tests pin the reported decisions to a single implementation.
 
 Excluded by design (see docs/adr/0001-shared-run-mode-decisions.md):
   * counters / summary lines - inherently delta-oriented for incremental
-    ("New PDFs scanned", "PDF copies written") vs whole-tree for full.
+    ("New PDFs scanned", "PDF copies written"/"planned") vs whole-tree for full.
   * `scanned` - run-scoped OCR events, not a tree property.
   * `orphans` - full derives them from the input classification, incremental
     from a live `_orphans/` scan (which also sees earlier runs' parks).

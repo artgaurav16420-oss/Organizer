@@ -34,7 +34,7 @@ EXPECTED = (
     "  Root assemblies:     1\n"
     "  BOM edges kept:      1\n"
     "  Cycles broken:       0\n"
-    "  PDF copies written:  2"
+    "  PDF copies planned:  2"
 )
 
 
