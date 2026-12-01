@@ -76,6 +76,49 @@ All notable changes to the Fermi PDF organizer are recorded here.
 - **A refused planned copy is reported.** `reconcile_tree` recorded nothing
   when a planned copy failed, so `--repair` exited 0 on a tree it had not
   fixed. The refusal now lands in the review list, and the run exits 2.
+- **An incremental run that places nothing now refuses.** `_incremental_place`
+  tracked only the fan-out cap, so when every kept root met a guard (a leftover
+  file where the folder goes, a failed copy, a linked ancestor) the run placed
+  nothing and still exited 0. Every placement helper now reports through
+  `place_files`' hook, and the run is a placement refusal exactly as full mode
+  reports it.
+- **A diamond child keeps its direct copy in a same-batch run.** The root case
+  marked every descendant of a new caretaker as already copied under that
+  claimant, although only the root itself sits directly there. A child listed
+  by the claimant's own BOM lost its direct copy when it arrived in the same
+  batch as its intermediate parent, so the tree depended on batch grouping.
+  Only the root's own pair is marked now.
+- **Incremental and repair report the same roots and unplaced files as full
+  mode.** The Roots sheet, the ROOTS KPI and the Unplaced section came from the
+  plan rather than from what the run placed, so a cap-dropped root named a
+  folder that was never created and its stranded PDFs appeared nowhere. Both
+  now come from the roots placement actually copied for, with parked
+  `_orphans/` copies subtracted.
+- **A delta no longer re-extracts the whole tree.** Incremental and repair
+  re-open every organized PDF so their reported decisions stay whole-tree,
+  which meant full-archive OCR on every batch. `_scan_organized` now reuses a
+  per-stem record from `.fermi_organizer_org_cache.json` at the output root
+  when the tree copy's size and mtime match, replays its OCR event so NAME
+  votes and the Scanned sheet are unchanged, and re-extracts anything new,
+  changed, unreadable or errored. The fingerprint carries the record version,
+  the OCR mode, the PyMuPDF version and a digest of `extraction.py`, so an
+  upgraded tool never replays an old decision. Dry runs read the cache but
+  never write it.
+- **The workbook walks the output tree once.** `names_from_tree` and the
+  workbook scan enumerated the same unchanged tree back to back, each resolving
+  every directory twice for the link check. `treescan.walk_output_tree` now
+  returns the PDF lists and the live directories in one pruned walk,
+  `names_from_tree` sorts that list to the order its own walk produced, and the
+  workbook takes the same scan. A 3,000-folder tree drops from about 2.9 s of
+  enumeration to 1.5 s per workbook pass.
+- **A first dry-run into a fresh `--output` takes the run lock.** The lock was
+  skipped when the folder did not exist, yet the post-work creates it to write
+  the shared workbook and `<xlsx>.history.json`; a concurrent run's unlocked
+  read-modify-write lost 11 of 24 history rows in a measured race.
+  `acquire_run_lock` now creates the folder and locks it, mapping an
+  uncreatable folder to exit 1. The `.txt` and its workbook link are still
+  skipped when the tree did not exist at run start, and the log now says
+  `Report NOT saved (no output folder at run start)`.
 
 ### Dependencies: PyMuPDF 2.1, and the Tesseract floor moves to 5.5.4
 
