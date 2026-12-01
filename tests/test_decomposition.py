@@ -78,7 +78,7 @@ def test_refresh_from_run_writes_all_sheets(tmp_path):
     from openpyxl import load_workbook
     wb = load_workbook(xlsx)
     assert wb.sheetnames == ["Dashboard", "Missing", "CHK", "Scanned",
-                             "Watermark", "Orphans", "Superseded", "Roots",
+                             "Watermark", "Orphans", "Superseded", "Roots", "Skipped roots",
                              "USED ON check", "Title block check", "Files",
                              "Run History"]
     assert Path(str(xlsx) + ".history.json").is_file()

@@ -657,6 +657,7 @@ def build_workbook(path, ctx: WorkbookContext, log=None, live=None):
     orph = wb.create_sheet("Orphans")
     superseded = wb.create_sheet("Superseded")
     roots_ws = wb.create_sheet("Roots")
+    skipped_ws = wb.create_sheet("Skipped roots")
     mism_ws = wb.create_sheet("USED ON check")
     tb_ws = wb.create_sheet("Title block check")
     files = wb.create_sheet("Files")
@@ -670,7 +671,10 @@ def build_workbook(path, ctx: WorkbookContext, log=None, live=None):
     # so a diagnostic row describes a PDF that the link would not open.
     stale_tree = mode.endswith("DRY-RUN") and not mode.startswith("REPAIR")
     links = _stem_linker(live, ctx.get("output", ""), enabled=not stale_tree)
-    missing_pairs = sorted(set(ctx.get("missing", [])))
+    # The sheet's primary column is the missing part number, so sort by it
+    # first: ordering by the referencing stem put one part's rows in
+    # non-adjacent rows and made one download look like several.
+    missing_pairs = sorted(set(ctx.get("missing", [])), key=lambda p: (p[1], p[0]))
     # Distinct part numbers, not (parent, ref) pairs: one missing drawing named
     # by three parents is one download, which is the workload the KPI implies.
     missing_count = len({val for _, val in missing_pairs})
@@ -687,14 +691,36 @@ def build_workbook(path, ctx: WorkbookContext, log=None, live=None):
     _orphans_sheet(orph, ctx, names, live)
     _superseded_sheet(superseded, live, ctx.get("output", ""))
     _roots_sheet(roots_ws, ctx, names, links)
+    _skipped_roots_sheet(skipped_ws, ctx, names, links)
     _mismatch_sheet(mism_ws, ctx, names, links)
     _titleblock_sheet(tb_ws, ctx, names, links)
     _files_sheet(files, ctx, names, live)
     _history_sheet(hist, ctx, counters, missing_pairs, path, log)
 
     wb.active = 0
-    wb.save(path)
+    _save_atomic(wb, path)
     return path
+
+
+def _save_atomic(wb, path):
+    """Write the workbook to a PID-named sibling, then rename it into place.
+
+    `wb.save(path)` opens the fixed artifact name in place and follows whatever
+    already sits there, so a symlink or hardlink pre-planted in a shared output
+    folder is truncated and rewritten with this run's bytes. Every tree
+    mutation in fsops refuses a linked target for the same reason; os.replace
+    swaps the directory entry instead of writing through the link.
+    """
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        wb.save(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ------------------------------------------------------------------ Dashboard
@@ -807,7 +833,10 @@ def _dash_sheet(dash, ctx, counters, live, missing_pairs, missing_count):
     # Partial skips set placement_refused too: count the skipped roots, not 1.
     refused_n = len(skipped) if skipped else (1 if ctx.get("placement_refused") else 0)
     items = [
-        ("Placement refused", refused_n, "red", None, True),
+        # Partial skips land on the Skipped roots sheet, which lists each root
+        # the cap dropped; a name-plan refusal has none, so its row stays plain.
+        ("Placement refused", refused_n, "red",
+         "Skipped roots" if skipped else None, True),
         ("Missing parts", missing_count, "red", "Missing", True),
         ("CHK unapproved", chk_n, "amber", "CHK", True),
         ("Orphans parked (live)", orph_n, "orange", "Orphans", False),
@@ -949,7 +978,7 @@ def _missing_sheet(missing, missing_pairs, names):
     rows = [[val, names.get(val, "") or "-", stem, "Download approved DWG from Teamcenter"]
             for stem, val in missing_pairs]
     _table(missing, ["Missing FERMI#", "Name", "Referenced by drawing", "Action"],
-           (22, 38, 30, 42), rows, tab="red", pills={4: "red"},
+           (22, 38, 30, 42), rows, tab="red",
            empty="No missing parts - every referenced drawing is in the folder",
            note=("About this sheet",
                  "Part numbers referenced by a parent's BOM that have no PDF in the input "
@@ -979,7 +1008,7 @@ def _scanned_sheet(scanned_ws, ctx, names, link):
                      if isinstance(pages, (list, tuple)) else str(pages))
         rows.append([stem, names.get(stem, "") or "-", pages_txt])
     _table(scanned_ws, ["Stem (scanned PDF)", "Name", "OCR page(s)"], (30, 44, 18), rows,
-           tab="blue", aligns=["left", "left", "center"], pills={3: "blue"},
+           tab="blue", aligns=["left", "left", "center"],
            link_cols={1: link},
            empty="No scanned (image-only) PDFs",
            note=("About this sheet",
@@ -1065,6 +1094,29 @@ def _roots_sheet(roots_ws, ctx, names, link):
                  "(check the Files sheet).", "green"))
 
 
+def _skipped_roots_sheet(ws, ctx, names, link):
+    """Roots the fan-out cap refused: the dashboard count, made clickable.
+
+    ctx['skipped_roots'] is [(stem, planned_copies)]. It is read elsewhere only
+    for the refused count, so before this sheet the highest-severity dashboard
+    row named a number with nothing behind it and the roots existed only in
+    the .txt report.
+    """
+    data = ctx.get("skipped_roots") or []
+    rows = [[stem, names.get(stem, ""), planned]
+            for stem, planned in sorted(data, key=lambda t: t[0])]
+    _table(ws, ["Root drawing", "Name", "Planned copies (subtree)"],
+           (26, 40, 26), rows, tab="amber", aligns=["left", "left", "center"],
+           link_cols={1: link},
+           empty="No roots were skipped this run",
+           note=("About this sheet",
+                 "Root assemblies dropped because the plan's copy count "
+                 "(MAX_PLANNED_COPIES) was exceeded. Nothing under them was "
+                 "placed, and their exclusive children are listed under Unplaced "
+                 "PDFs in the .txt report. Review the BOM graph or raise the cap.",
+                 "amber"))
+
+
 def _mismatch_sheet(mism_ws, ctx, names, link):
     mism_data = ctx.get("mismatches", [])  # [(parent, child, actual_list|str), ...]
     bug_data = ctx.get("used_on_bugs", [])  # [(parent, child), ...]
@@ -1096,12 +1148,16 @@ def _mismatch_sheet(mism_ws, ctx, names, link):
     _inert_text(_cell)
     _cell.font = _font(9, False, MUTED, italic=True)
     sub = base + 2
+    # Same header fill as every other table (_table/_hdr use DARK): the sub-table
+    # was NAVY, so one sheet showed two differently-coloured tables. It stays a
+    # sub-table rather than its own sheet because Excel allows one AutoFilter
+    # per worksheet and the sheet's filter already covers the top table.
     for ci, text in enumerate(("Parent drawing", "Parent name", "Child part", "Child name"),
                               start=1):
         c = mism_ws.cell(row=sub, column=ci, value=text)
         _inert_text(c)
         c.font = _font(10, True, WHITE)
-        c.fill = _solid(NAVY)
+        c.fill = _solid(DARK)
         c.alignment = Alignment(horizontal="left", vertical="center", indent=1)
     mism_ws.row_dimensions[sub].height = 24
     if not bug_data:
@@ -1134,7 +1190,7 @@ def _titleblock_sheet(tb_ws, ctx, names, link):
     rows = [[stem, names.get(stem, "") or "-", field, fval, tval]
             for stem, field, fval, tval in sorted(data, key=lambda t: t[0])]
     _table(tb_ws, ["Stem (current file)", "Name", "Field", "In filename", "In title block"],
-           (30, 34, 12, 26, 26), rows, tab="amber", pills={3: "amber"},
+           (30, 34, 12, 26, 26), rows, tab="amber",
            link_cols={1: link},
            aligns=["left", "left", "center", "left", "left"],
            empty="Every filename agrees with its title block",
