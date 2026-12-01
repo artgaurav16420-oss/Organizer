@@ -996,3 +996,42 @@ def test_reconcile_refuses_a_folder_holding_a_sibling_sheet(tmp_path):
     assert (wrong / "F10126106_A___DWG2.pdf").is_file()
     assert not (out / "A").exists()
     assert any("folder shared with F10126106_A___DWG2.pdf" in m for m in logged)
+
+
+def test_repair_promotes_an_archived_sheet_with_no_live_twin(tmp_path, make_pdf):
+    # The archive holds a full revision of a sheet set, but the tree only has
+    # sheet one. Sheet two has no live same-sheet twin, so it never enters the
+    # supersede pairs - it is promoted as a new drawing. It must still count as
+    # promoted and have its archive source cleared, or _superseded/ keeps a
+    # byte-identical duplicate of a live drawing forever.
+    src = tmp_path / "in"
+    src.mkdir()
+    make_pdf(src / "F10126106_A___DWG1.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Sheet one"])
+    make_pdf(src / "F10126106_A___DWG2.pdf",
+             ["FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Sheet two"])
+    make_pdf(src / "F10126107.pdf", ["NAME", "Child one"])
+    make_pdf(src / "F10126108.pdf", ["NAME", "Child two"])
+    out = tmp_path / "out"
+    run_full(src, out, False, lambda m: None, jobs=1)
+
+    # Sheet two's live copy is gone (an older build's tree, or a hand edit).
+    for pdf in out.rglob("F10126106_A___DWG2.pdf"):
+        pdf.unlink()
+
+    sup = out / "_superseded"
+    sup.mkdir(exist_ok=True)
+    for sheet in ("1", "2"):
+        make_pdf(tmp_path / f"sheet{sheet}.pdf",
+                 ["FERMI PART LIST", f"F1012610{6 + int(sheet)} CHILD PART",
+                  "NAME", f"Sheet {sheet}"])
+        shutil.copy2(tmp_path / f"sheet{sheet}.pdf",
+                     sup / f"1.1.2.0 F10126106-B___DWG{sheet}.pdf")
+
+    ctx = run_repair(out, dry_run=False, log=lambda m: None, jobs=1)
+
+    assert ctx["repair"]["promoted"] == 2
+    live = {Path(p).name.lower() for p in _live_paths(out)}
+    assert {"f10126106_b___dwg1.pdf", "f10126106_b___dwg2.pdf"} <= live
+    archived = {p.name.lower() for p in sup.glob("*.pdf")}
+    assert "1.1.2.0 f10126106-b___dwg2.pdf" not in archived

@@ -517,7 +517,7 @@ def _copy_atomic(src, dst, stop=None):
 
 
 def place_files(children, roots, index, folder, dry_run, log, names_of=None, folder_names=None, renames=None,
-                lock=None, placed_out=None, failed_out=None):
+                lock=None, placed_out=None, failed_out=None, copied_out=None):
     """Copy every root's subtree into nested folders; returns the copy count.
 
     `roots` may be any iterable: it is materialised here because it is read
@@ -531,11 +531,14 @@ def place_files(children, roots, index, folder, dry_run, log, names_of=None, fol
     failed mkdir) adds that subtree, since its files are never attempted. A
     stem a shared claimant copied under one parent stays out even if the same
     copy failed under another - the tree holds it, so it is placed.
-    Folder names come from `folder_names` (already path-shortened), falling
-    back to `names_of`. `renames` maps a stem to the copied file's new name
-    (re-keyed misnamed files). Dry-run logs planned copies without touching
-    disk; oversized paths/subtrees are skipped with a warning. Raises
-    PlacementRefusedError when the planned fan-out exceeds
+    `copied_out` carries that across CALLS: a caller that places in more than
+    one pass (incremental's per-claimant calls) shares one set between them,
+    and a failure recorded by one call is dropped by a copy another call made,
+    in either order. Folder names come from `folder_names` (already
+    path-shortened), falling back to `names_of`. `renames` maps a stem to the
+    copied file's new name (re-keyed misnamed files). Dry-run logs planned
+    copies without touching disk; oversized paths/subtrees are skipped with a
+    warning. Raises PlacementRefusedError when the planned fan-out exceeds
     MAX_PLANNED_COPIES (nothing is created).
     `lock` is this run's lock path (None = unlocked): our token is re-read
     from the file once per folder, so a run stolen mid-placement stops with
@@ -669,11 +672,20 @@ def place_files(children, roots, index, folder, dry_run, log, names_of=None, fol
         if placed_out is not None and total_copies > copies_before:
             placed_out.append(root)
 
+    # This call's copies go in first: the subtraction below must be able to
+    # clear a failure an earlier call recorded for a stem this call wrote.
+    if copied_out is not None:
+        copied_out.update(copied)
     if failed_out is not None:
         # Subtract the stems another claimant did copy: a shared drawing is
         # written into every claimant's subtree, so one failed attempt does
         # not make it unplaced while a copy sits in the tree.
         failed_out.update(failed_seen - copied)
+        if copied_out is not None:
+            # ... and the same across calls, which the per-call `copied` above
+            # cannot see: a claimant that copied this stem in an earlier call
+            # already put it in the tree (see the `copied_out` docstring).
+            failed_out -= copied_out
 
     if skipped_count:
         log(f"  Skipped {skipped_count} path(s) due to length limits")

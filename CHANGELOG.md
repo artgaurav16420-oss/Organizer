@@ -4,6 +4,45 @@ All notable changes to the Fermi PDF organizer are recorded here.
 
 ## Unreleased
 
+### Fix: final review pass on the branch diff
+
+- **A repair promotes an archived sheet that has no live twin.** With the
+  per-sheet supersede matching, an archived sheet of the promoted revision
+  whose own sheet is missing from the tree never enters the supersede pairs:
+  it is placed as a new drawing. It was then left out of the promotion count
+  and its `_superseded/` source was never cleared, so a byte-identical
+  duplicate of a live drawing stayed in the archive and every later workbook
+  listed it under Superseded. A staged archive copy that ends up live now
+  counts as promoted and has its source removed, in a real run and in a dry
+  run's plan alike.
+- **Two sheets of one revision bump can both adopt the same child.**
+  `_move_children_under_superseding` recorded each move in `moved_dirs` but
+  never applied it to the organized index, so the second claimant read the
+  pre-move path, refused the move with "could not list folder", and the run
+  exited 0 with the child under one sheet only. The index now describes the
+  tree as it is, and a child claimed twice in one pass is copied for the
+  second claimant - the shared-child rule, whatever the starting shape.
+- **A drawing copied under one claimant is not reported as unplaced.**
+  Incremental hands one failure set to several `place_files` calls, and a
+  call only subtracts the stems it copied itself. A shared child refused
+  under one parent and written under another stayed in the set and was
+  listed under Unplaced although the tree held it. `place_files` now shares
+  a `copied_out` set across calls, so a copy clears an earlier refusal in
+  either order, restoring the full/incremental parity the Unplaced section
+  claims.
+- **A malformed extraction-cache record is re-extracted, not trusted.** The
+  sidecar's `ocr` field was passed to `dict(...)` unchecked, so a corrupted
+  record raised out of the run. A record whose `ocr` is not a mapping is now
+  a cache miss.
+- **The pool branch primes the parent's OCR state.** Only workers probed
+  Tesseract, so a library caller with `--jobs` > 1 fingerprinted the
+  extraction cache as Tesseract-less even when it was installed, and could
+  replay records made while it was missing. Both branches probe in the
+  parent now.
+- **Docstrings match the actual order.** `names_from_tree` sorts root folders
+  first, then lexicographically - the current shape, not merely the depth
+  the old walk implied. The nested candidates keep the old walk's order.
+
 ### Fix: adversarial review round, 20 findings (highs and mediums)
 
 - **Output-root PDFs are no longer counted as live tree copies.** `place_files`

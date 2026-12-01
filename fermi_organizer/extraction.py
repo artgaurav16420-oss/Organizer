@@ -2444,26 +2444,25 @@ def run_parallel(task, paths, jobs=0, ocr_enabled=True):
     """Task results (OCR event delta stripped) for every path, in input order.
 
     jobs <= 1 runs serially in-process; otherwise a process pool. Both
-    branches leave OCR probed: a pool worker in _ocr_worker_init, the serial
-    branch here, because the parent context a library caller owns has never
-    been primed. Worker OCR events are merged back into the parent OCR context
-    so the OCR report stays complete. A pool caller must keep its call under
-    the `if __name__ == "__main__":` guard: spawn re-imports the caller in
-    every worker (this is Python's spawn contract, not a choice made here -
-    the package CLI and its launcher already do it).
+    branches probe OCR in the PARENT first, and a pool worker primes itself
+    again in _ocr_worker_init: the context a library caller owns has never
+    been primed, and the parent's `OCR.available` feeds the extraction cache
+    fingerprint, so a pool run that skipped it would key its cache on a
+    Tesseract-less reading. Worker OCR events are merged back into the parent
+    OCR context so the OCR report stays complete. A pool caller must keep its
+    call under the `if __name__ == "__main__":` guard: spawn re-imports the
+    caller in every worker (this is Python's spawn contract, not a choice made
+    here - the package CLI and its launcher already do it).
     """
     jobs = resolve_jobs(jobs)
+    # Probe once per run context (a failed probe sets reason) and never reset
+    # here: the parent context carries the events/memos earlier phases recorded.
+    # Serial would otherwise record every sparse page as scanned and skip it,
+    # and the pool branch would fingerprint the cache without Tesseract.
+    if (ocr_enabled and OCR.enabled
+            and not OCR.available and OCR.reason is None):
+        _probe_tesseract()
     if jobs <= 1:
-        # A pool worker primes its own OCR context in _ocr_worker_init; this
-        # branch runs in the parent, which only the CLI startup block primes.
-        # A library caller that never ran that block has OCR enabled but not
-        # available, so every sparse page is recorded as scanned and then
-        # skipped - the same input reads a NAME only at jobs >= 2. Probe once
-        # per run context (a failed probe sets reason) and never reset here:
-        # the parent context carries the events/memos earlier phases recorded.
-        if (ocr_enabled and OCR.enabled
-                and not OCR.available and OCR.reason is None):
-            _probe_tesseract()
         return [r[:-1] for r in (task(p) for p in paths)]
     from concurrent.futures import ProcessPoolExecutor
     # Explicit spawn context: fork is unsafe in a multi-threaded parent, and

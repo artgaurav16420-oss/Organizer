@@ -3614,3 +3614,92 @@ def test_extraction_digest_covers_extraction_and_config():
         digest.update((pkg / name).read_bytes())
 
     assert runmodes._extraction_digest() == digest.hexdigest()[:16]
+
+
+def test_run_incremental_shared_child_survives_a_two_sheet_bump(tmp_path, make_pdf):
+    # Two sheets of one revision bump both list the same child, whose only
+    # copy sits under a third parent. The first claim moves it under that
+    # sheet (the documented supersede rule); the second must see the moved
+    # folder and COPY for its own sheet, not refuse with "could not list
+    # folder" against a path that no longer exists.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126105.pdf",
+             ["FERMI PART LIST", "F10126111 CHILD PART", "NAME", "Holder"])
+    make_pdf(in_dir / "F10126106_A___DWG1.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Sheet one"])
+    make_pdf(in_dir / "F10126106_A___DWG2.pdf",
+             ["FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Sheet two"])
+    for stem, name in (("F10126107", "Child one"), ("F10126108", "Child two"),
+                       ("F10126111", "Shared child")):
+        make_pdf(in_dir / f"{stem}.pdf", ["NAME", name])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+
+    make_pdf(in_dir / "F10126106_B___DWG1.pdf",
+             ["FERMI PART LIST", "F10126111 CHILD PART", "NAME", "Sheet one"])
+    make_pdf(in_dir / "F10126106_B___DWG2.pdf",
+             ["FERMI PART LIST", "F10126111 CHILD PART", "NAME", "Sheet two"])
+    logged = []
+    run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    holders = sorted(p.parent.parent.name for p in out.rglob("F10126111.pdf"))
+    assert holders == ["F10126106 Sheet one", "F10126106 Sheet two"], holders
+    assert "could not list folder" not in text
+
+
+def test_run_incremental_does_not_report_a_copied_stem_as_unplaced(tmp_path, make_pdf):
+    # A shared child refused under one claimant and copied under another is in
+    # the tree, so it is not unplaced. The failure set is shared across the
+    # per-claimant place_files calls, so the copy must clear it.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    for stem, name in (("F10190001", "Parent A"), ("F10190002", "Parent B")):
+        make_pdf(in_dir / f"{stem}.pdf",
+                 ["FERMI PART LIST", "F10190003 CHILD PART", "NAME", name])
+    make_pdf(in_dir / "F10190003.pdf", ["NAME", "Shared child"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    # A stray file where the child folder belongs under Parent A: that mkdir
+    # fails, while the copy under Parent B still lands.
+    for parent in ("F10190001 Parent A", "F10190002 Parent B"):
+        folder = out / parent / "F10190003 Shared child"
+        (folder / "F10190003.pdf").unlink()
+        folder.rmdir()
+    (out / "F10190001 Parent A" / "F10190003 Shared child").write_text(
+        "not a folder", encoding="utf-8")
+
+    logged = []
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    assert (out / "F10190002 Parent B" / "F10190003 Shared child"
+            / "F10190003.pdf").is_file()
+    assert "--- Unplaced PDFs" not in text, text
+    assert ctx["placement_refused"] is False
+
+
+def test_organized_cache_rejects_a_malformed_ocr_record(tmp_path, make_pdf):
+    # A corrupted sidecar must force re-extraction, not raise out of the run:
+    # `dict(rec["ocr"], secs=0.0)` on a non-mapping is an uncaught TypeError.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126106.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Parent"])
+    make_pdf(in_dir / "F10126107.pdf", ["NAME", "Child"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    make_pdf(in_dir / "F10126108.pdf", ["NAME", "Trigger"])
+    run_incremental(in_dir, out, False, lambda m: None, jobs=1)
+
+    cache = out / runmodes.ORG_CACHE_NAME
+    data = json.loads(cache.read_text(encoding="utf-8"))
+    for rec in data["stems"].values():
+        rec["ocr"] = "not a mapping"
+    cache.write_text(json.dumps(data), encoding="utf-8")
+
+    make_pdf(in_dir / "F10126109.pdf", ["NAME", "Trigger two"])
+    logged = []
+    run_incremental(in_dir, out, False, logged.append, jobs=1)
+    assert any("re-extracting" in line for line in logged), logged

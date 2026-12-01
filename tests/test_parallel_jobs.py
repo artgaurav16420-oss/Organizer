@@ -248,3 +248,30 @@ def test_run_parallel_serial_failed_probe_is_not_repeated(tmp_path, monkeypatch)
     assert extraction.OCR.available is False
     assert extraction.OCR.reason is not None
     assert len(calls) == 1
+
+
+def _trivial_task(path):
+    """Picklable task for the pool branch: no OCR, empty event delta."""
+    return path, {}
+
+
+def test_run_parallel_pool_primes_the_parent_ocr(tmp_path, monkeypatch):
+    # The organized-extraction cache fingerprint is read in the PARENT, and
+    # the pool branch used to prime only its workers. A library caller with
+    # jobs > 1 therefore fingerprinted the cache as Tesseract-less even when
+    # it was installed, so records made without it were replayed as current.
+    _point_tesseract_at(tmp_path, monkeypatch)
+
+    class _Proc:
+        stdout = b"tesseract 5.5.4"
+        stderr = b""
+        returncode = 0
+
+    monkeypatch.setattr(extraction.subprocess, "run", lambda *a, **k: _Proc())
+    extraction.OCR.reset(enabled=True)
+    assert extraction.OCR.available is False
+
+    assert extraction.run_parallel(_trivial_task, ["x"], jobs=2) == [("x",)]
+
+    assert extraction.OCR.available is True
+    assert extraction.OCR.version == "5.5.4"
