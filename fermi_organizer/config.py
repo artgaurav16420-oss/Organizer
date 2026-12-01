@@ -230,10 +230,16 @@ PARTS_HEADER_RE = re.compile(
     r"^(FERMI\s+)?PARTS?\s+LIST\b|^BOM\b|^BILL\s+OF\s+MATERIALS?\b",
     re.IGNORECASE,
 )
-PARTS_HEADER_COMBO_RE = re.compile(
-    r"\bITEM\b.*\bFERMI\b|\bFERMI\b.*\bITEM\b",
-    re.IGNORECASE,
-)
+# The single-line combo means "this line prints both column labels, in either
+# order" - the predicate the old alternation spelled. Two searches, not
+# r"\bITEM\b.*\bFERMI\b|\bFERMI\b.*\bITEM\b": that .* is unbounded, so the
+# engine restarts its tail scan from every occurrence of the first label and a
+# line repeating one label (a flattened notes block in a text layer) costs
+# O(n^2) - 16 s for 120k characters, on every page, before BOM parsing starts.
+# These are linear and, unlike a bounded gap, still match a wide header whose
+# labels sit far apart.
+PARTS_HEADER_ITEM_RE = re.compile(r"\bITEM\b", re.IGNORECASE)
+PARTS_HEADER_FERMI_RE = re.compile(r"\bFERMI\b", re.IGNORECASE)
 STOP_RE = re.compile(
     r"^(?:MATERIAL|DESCRIPTION|PROJECT|CATEGORY|GROUP|DRAWING|SHEET|REV|"
     r"SCALE|SIZE|DRAWN|CHECKED|APPROVED|DATE|NAME|TITLE|NUMBER|NOTES?|"
