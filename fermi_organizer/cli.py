@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """CLI entry point for the Fermi PDF organizer (split-layout version)."""
 import argparse
 import os
@@ -8,7 +7,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-from .config import MAX_JOBS
+from .config import MAX_JOBS, OCR_SECURITY_FLOOR
 from .extraction import OCR, resolve_jobs
 from .fsops import (
     LockLostError,
@@ -54,9 +53,11 @@ def _jobs_arg(raw):
 def build_parser():
     """Build and return the argparse parser for the Fermi PDF organizer CLI."""
     parser = argparse.ArgumentParser(
+        prog="organize_fermi_pdfs.py",
         description="Organize Fermi lab PDF drawings into nested folders based on BOM tables."
     )
-    parser.add_argument("folder", help="Folder containing Fermi PDF drawings")
+    parser.add_argument("folder", help="Folder containing Fermi PDF drawings; with --repair, "
+                                      "the output tree to repair")
     parser.add_argument("--output", help="Output folder for organized structure; use an isolated "
                                 "folder such as \"<input>/Output\" for repeat runs (default: same as input)")
     parser.add_argument("--dry-run", action="store_true",
@@ -89,9 +90,11 @@ def _ocr_version_tuple(version):
 
 # First release containing every advisory batch recorded in
 # THIRD_PARTY_NOTICES.md: the 2026-08 model-file deserialization fixes, and
-# the 2026-11-26 batch (mostly image-triggered). A recommendation, not a
-# refusal: the CLI OCR calls are subprocess-bounded.
-_OCR_SECURITY_FLOOR = (5, 5, 5)
+# the 2026-11-26 batch (mostly image-triggered). The CLI's own OCR calls are
+# subprocess-bounded, so a floor below this only warns here; the separate
+# in-process get_textpage_ocr pass is refused outright by extraction
+# (config.OCR_SECURITY_FLOOR is the single definition both read).
+_OCR_SECURITY_FLOOR = OCR_SECURITY_FLOOR
 
 
 def _log_ocr_startup(log):
@@ -175,7 +178,7 @@ def _parse_args(argv=None):
 def _resolve_folders(parser, args):
     """Validated (folder, output); exits 1 on a bad path, usage error on a
     contradictory flag combination."""
-    folder = Path(args.folder).resolve()
+    folder = Path(args.folder).expanduser().resolve()
     if not folder.is_dir():
         print(f"ERROR: not a directory: {folder}", file=sys.stderr)
         sys.exit(1)
@@ -190,7 +193,7 @@ def _resolve_folders(parser, args):
             parser.error("--repair does not re-key drawings; run --rekey-titleblock with a "
                          "normal run")
 
-    output = Path(args.output).resolve() if args.output else folder
+    output = Path(args.output).expanduser().resolve() if args.output else folder
     if not output.is_dir() and not args.dry_run:
         try:
             output.mkdir(parents=True, exist_ok=True)
@@ -326,9 +329,22 @@ def _write_report(report_path, log_lines):
     after placement had already copied files. `backslashreplace` renders them
     as visible \\udcXX escapes, so the report is always written and stays valid
     UTF-8. OSError still propagates to the caller's warning.
+
+    The text goes to a PID-named sibling first and is renamed into place:
+    `write_text` on the final name follows a pre-planted symlink or hardlink in
+    a shared output folder and truncates whatever it points at.
     """
-    report_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8",
-                           errors="backslashreplace")
+    tmp = report_path.with_name(f"{report_path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text("\n".join(log_lines) + "\n", encoding="utf-8",
+                       errors="backslashreplace")
+        os.replace(tmp, report_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _console_safe(msg, stream=None):
@@ -356,6 +372,18 @@ def _console_safe(msg, stream=None):
 
 def main(argv=None):
     """Parse args, run the selected mode, write the report + live workbook."""
+    try:
+        _run_main(argv)
+    except KeyboardInterrupt:
+        # run_* releases the run lock from a BaseException handler, so an
+        # interrupt leaves no stale lock. Exit 130 (the shell's convention for
+        # SIGINT) instead of a traceback that reads like an unexpected crash.
+        print("\nInterrupted.", file=sys.stderr)
+        sys.exit(130)
+
+
+def _run_main(argv=None):
+    """main()'s body, kept separate so KeyboardInterrupt maps to exit 130."""
     parser, args = _parse_args(argv)
     folder, output = _resolve_folders(parser, args)
     # Whether the tree existed when the run started: acquire_run_lock creates

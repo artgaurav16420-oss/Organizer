@@ -665,3 +665,57 @@ def test_write_report_survives_an_undecodable_filename_byte(tmp_path):
     # Valid UTF-8: the surrogate is rendered as a visible escape, not dropped.
     assert report.read_bytes().decode("utf-8").splitlines() == [
         "ok line", "bad \\udcff name"]
+
+
+def test_write_report_does_not_follow_a_preplanted_link(tmp_path):
+    # A shared output folder can hold a link planted at the report's name.
+    # write_text() on the final name truncates and rewrites the link target,
+    # so the link's contents must be untouched after the run.
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me\n", encoding="utf-8")
+    report = tmp_path / "organize_fermi_pdfs_report.txt"
+    try:
+        os.link(victim, report)
+    except OSError:
+        pytest.skip("hardlinks unavailable on this filesystem")
+
+    cli_module._write_report(report, ["ok line"])
+
+    assert victim.read_text(encoding="utf-8") == "keep me\n"
+    assert report.read_text(encoding="utf-8") == "ok line\n"
+    assert report.stat().st_nlink == 1
+
+
+def test_usage_text_names_the_launcher_not_the_module():
+    # python -m fermi_organizer.cli used to print "usage: cli.py ..." so the
+    # help never named the documented launcher.
+    assert cli_module.build_parser().prog == "organize_fermi_pdfs.py"
+
+
+def test_input_folder_expands_a_leading_tilde(monkeypatch, tmp_path, make_pdf):
+    # PowerShell does not expand "~/..." inside a quoted argument; passing the
+    # literal path used to exit 1 with "not a directory".
+    make_pdf(tmp_path / "F10126106.pdf", ["NAME", "Bracket assembly"])
+    real = os.path.expanduser
+    monkeypatch.setattr(os.path, "expanduser",
+                        lambda p: str(tmp_path) if p == "~" else real(p))
+    out = tmp_path / "Output"
+    out.mkdir()
+    monkeypatch.setattr(sys, "argv",
+                        ["organize_fermi_pdfs.py", "~", "--output", str(out),
+                         "--dry-run", "--no-ocr", "--jobs", "1"])
+    assert cli_module.main() is None
+    assert list(out.glob("organize_fermi_pdfs_report_*.txt"))
+
+
+def test_keyboard_interrupt_exits_130(monkeypatch, tmp_path, capsys):
+    # A Ctrl-C surfaced as a traceback and the interpreter's exit 1, which
+    # scripts read as a refused run rather than an interrupt.
+    monkeypatch.setattr(cli_module, "_dispatch_mode",
+                        lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    monkeypatch.setattr(sys, "argv",
+                        ["organize_fermi_pdfs.py", str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        cli_module.main()
+    assert exc.value.code == 130
+    assert "Interrupted." in capsys.readouterr().err
