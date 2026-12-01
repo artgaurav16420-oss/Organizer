@@ -4,9 +4,79 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pymupdf
+
 from fermi_organizer.cli import build_parser, run_mode_label
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _make_pdf_with_unicode_name(path, name_line):
+    """PDF whose NAME line carries a non-Latin-1 character.
+
+    conftest.make_pdf inserts with base-14 Helvetica, which has no Greek glyph
+    (omega lands as a middle dot), so this uses PyMuPDF's bundled CJK font:
+    same 11pt/16pt layout, a text layer that really holds the character.
+    """
+    font = pymupdf.Font("cjk")
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_font(fontname="F0", fontbuffer=font.buffer)
+    for i, line in enumerate(["NAME", name_line]):
+        page.insert_text((72, 72 + 16 * i), line, fontsize=11, fontname="F0")
+    doc.save(str(path))
+    doc.close()
+
+
+def test_cli_survives_a_console_that_cannot_encode_a_drawing_name(tmp_path):
+    # A NAME outside the console code page (omega on cp1252) used to raise
+    # UnicodeEncodeError out of log()'s print() and abort the run with exit 1
+    # and no report. PYTHONIOENCODING pins the child's stdout encoding so the
+    # case reproduces on every CI platform, not only a cp1252 Windows box.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    _make_pdf_with_unicode_name(in_dir / "F10126106.pdf", "OMEGA Ω ASSY")
+
+    env = dict(os.environ, PYTHONIOENCODING="ascii")
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "organize_fermi_pdfs.py"), str(in_dir),
+         "--output", str(out), "--no-ocr", "--jobs", "1"],
+        cwd=str(ROOT), env=env, capture_output=True, timeout=180,
+    )
+
+    assert proc.returncode == 0, proc.stderr.decode("ascii", "replace")
+    # The console line is degraded to a visible escape...
+    assert b"OMEGA \\u03a9 ASSY" in proc.stdout
+    # ...the run finishes, and the UTF-8 report keeps the real name.
+    reports = list(out.glob("organize_fermi_pdfs_report_*.txt"))
+    assert len(reports) == 1
+    assert "OMEGA Ω ASSY" in reports[0].read_text(encoding="utf-8")
+    assert (out / "organize_fermi_report.xlsx").is_file()
+
+
+def test_cli_survives_a_console_that_cannot_encode_the_output_path(tmp_path, make_pdf):
+    # The header logs the paths first, so an all-ASCII batch used to abort
+    # when only the operator's chosen folder name was outside the code page.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    make_pdf(in_dir / "F10126106.pdf", ["NAME", "Parent assy"])
+    out = tmp_path / "Ω out"
+    out.mkdir()
+
+    env = dict(os.environ, PYTHONIOENCODING="ascii")
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "organize_fermi_pdfs.py"), str(in_dir),
+         "--output", str(out), "--dry-run", "--no-ocr", "--jobs", "1"],
+        cwd=str(ROOT), env=env, capture_output=True, timeout=180,
+    )
+
+    assert proc.returncode == 0, proc.stderr.decode("ascii", "replace")
+    assert b"Output folder: " in proc.stdout
+    reports = list(out.glob("organize_fermi_pdfs_report_*.txt"))
+    assert len(reports) == 1
+    assert "Mode: DRY-RUN" in reports[0].read_text(encoding="utf-8")
 
 
 def test_import_after_pymupdf_preimport_emits_no_deprecation():

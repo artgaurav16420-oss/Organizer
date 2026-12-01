@@ -296,6 +296,28 @@ def _escape_char(match):
     return "\\u%04x" % ord(ch) if ord(ch) > 0xff else "\\x%02x" % ord(ch)
 
 
+def _console_safe(msg, stream=None):
+    """Render `msg` so the console stream can encode it.
+
+    A drawing NAME or an operator path outside the console code page (cp1252
+    on a default Windows install) makes print() raise UnicodeEncodeError;
+    uncaught, that aborts the run - possibly after placement copies were
+    written and before the .txt report exists. Unencodable characters are
+    rendered as visible \\uNNNN escapes, the same treatment _plain_log_text
+    gives control characters. The .txt report keeps the real text: it is
+    written as UTF-8, so only the console line is degraded.
+    """
+    stream = sys.stdout if stream is None else stream
+    encoding = getattr(stream, "encoding", None)
+    if not encoding or msg.isascii():
+        return msg
+    try:
+        msg.encode(encoding)
+    except UnicodeEncodeError:
+        return msg.encode(encoding, "backslashreplace").decode(encoding, "replace")
+    return msg
+
+
 def main(argv=None):
     """Parse args, run the selected mode, write the report + live workbook."""
     parser, args = _parse_args(argv)
@@ -307,7 +329,7 @@ def main(argv=None):
 
     def log(msg):
         msg = _plain_log_text(msg)
-        print(msg)
+        print(_console_safe(msg))
         log_lines.append(msg)
 
     run_time = datetime.now().isoformat(timespec="seconds")
