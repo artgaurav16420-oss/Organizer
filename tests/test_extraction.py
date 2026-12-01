@@ -1,5 +1,6 @@
 """BOM / USED ON / NAME extraction from generated PDFs."""
 import os
+import time
 import types
 from pathlib import Path
 
@@ -117,6 +118,54 @@ def test_split_line_column_headers_enable_fallback(tmp_path, make_pdf):
     values = {v for v, *_rest in entries}
     assert "F10126107" in values
     assert "F10126108" not in values
+
+
+def test_parts_header_combo_matches_labels_far_apart(tmp_path):
+    # The single-line combo must still open the line-BOM gate when the two
+    # labels sit far apart: an A0 text layer can put ITEM and FERMI# hundreds
+    # of characters apart, so a bounded-gap "optimisation" would drop real
+    # headers. Builds the page directly because make_pdf's A4 page clips a
+    # line past ~945 characters.
+    pdf = tmp_path / "F10126106.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=2000, height=400)
+    page.insert_text((10, 40), "ITEM" + " " * 800 + "FERMI #", fontsize=8)
+    page.insert_text((10, 60), "F10126107 CHILD PART", fontsize=8)
+    doc.save(str(pdf))
+    doc.close()
+
+    entries, _method, _issues = extraction.extract_bom_entries(pdf)
+
+    assert ("F10126107", 1, "text-fallback", "CHILD PART") in entries
+
+
+def test_parts_header_combo_stays_linear_on_one_long_line(tmp_path):
+    # The old PARTS_HEADER_COMBO_RE joined ITEM and FERMI with an unbounded
+    # .*, so a line repeating one label re-scanned its tail from every
+    # occurrence: 16 s for 120k characters, on every page, before BOM parsing
+    # began. The bound names what a quadratic regression costs - orders of
+    # magnitude more than the linear check (~0.2 s here); wall-clock noise on a
+    # saturated shared runner is not a code defect.
+    for token in ("FERMI ", "ITEM "):
+        line = token * 20000
+        pdf = tmp_path / f"long_{token.strip()}.pdf"
+        doc = pymupdf.open()
+        # Wide enough that get_text returns the whole line (not a clipped one).
+        page = doc.new_page(width=len(line) * 6, height=200)
+        page.insert_text((10, 100), line, fontsize=6)
+        doc.save(str(pdf))
+        doc.close()
+
+        opened = pymupdf.open(pdf)
+        start = time.perf_counter()
+        header = extraction._doc_has_parts_header(opened)
+        elapsed = time.perf_counter() - start
+        opened.close()
+
+        # One repeated label with no second label is not a parts-list header.
+        assert header is False
+        assert elapsed < 3.0, (f"{token!r} repeated on a {len(line)}-char line "
+                               f"took {elapsed:.2f}s")
 
 
 def test_bare_fermi_note_after_row_is_not_a_bom_child():
@@ -859,6 +908,9 @@ def test_ensure_tesseract_unparseable_version_is_none(tmp_path, monkeypatch):
     fake = tmp_path / "tesseract.exe"
     fake.write_bytes(b"fake tesseract binary")
     monkeypatch.setenv("TESSERACT_EXE", str(fake))
+    # This install is not on PATH, so detection exports its directory there;
+    # owning PATH here keeps the tmp dir from leaking into later tests.
+    monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
 
     class _Proc:
         stdout = b"tesseract (no numeric version)"
@@ -1137,6 +1189,9 @@ def test_ensure_tesseract_probe_uses_explicit_env(tmp_path, monkeypatch):
     fake = tmp_path / "tesseract.exe"
     fake.write_bytes(b"fake tesseract binary")
     monkeypatch.setenv("TESSERACT_EXE", str(fake))
+    # Detection now exports this not-on-PATH directory; own PATH so the
+    # prepend is rolled back with the test.
+    monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
     monkeypatch.delenv("TESSDATA_PREFIX", raising=False)
     captured = {}
 
@@ -1166,6 +1221,10 @@ def test_export_for_pymupdf_switch_drops_stale_prefix(monkeypatch, tmp_path):
 
     a = tmp_path / "A"
     b = tmp_path / "B"
+    # Only a real <install>/tessdata is exported as TESSDATA_PREFIX (a guessed
+    # path would win over PyMuPDF's own search and break POSIX installs).
+    (a / "tessdata").mkdir(parents=True)
+    (b / "tessdata").mkdir(parents=True)
     monkeypatch.setenv("PATH", "C:\\x")
     monkeypatch.delenv("TESSDATA_PREFIX", raising=False)
     ocr = extraction._OcrContext()
@@ -1178,6 +1237,119 @@ def test_export_for_pymupdf_switch_drops_stale_prefix(monkeypatch, tmp_path):
     parts = os.environ["PATH"].split(os.pathsep)
     assert str(a) not in parts and parts[0] == str(b)
     assert os.environ["TESSDATA_PREFIX"] == str(b / "tessdata")
+
+
+def test_ensure_tesseract_exports_even_when_the_install_is_already_on_path(
+        tmp_path, monkeypatch):
+    # FIX: an earlier detection can export install A; a later one that finds
+    # install B already on PATH used to skip the exporter entirely, so A's
+    # prefix stayed first on PATH and TESSDATA_PREFIX kept A's tessdata -
+    # PyMuPDF then OCR'd with the stale binary.
+    import os
+
+    a = tmp_path / "A"
+    b = tmp_path / "B"
+    a_real = os.path.realpath(str(a))
+    b_real = os.path.realpath(str(b))
+    for d in (a, b):
+        (d / "tessdata").mkdir(parents=True)
+        (d / "tesseract.exe").write_bytes(b"fake tesseract binary")
+    monkeypatch.setenv("TESSERACT_EXE", str(b / "tesseract.exe"))
+    # B is reachable on PATH already - the branch that used to skip the export.
+    monkeypatch.setenv("PATH", os.pathsep.join([a_real, b_real]))
+    monkeypatch.delenv("TESSDATA_PREFIX", raising=False)
+
+    class _Proc:
+        stdout = b"tesseract 5.5.4"
+        stderr = b""
+        returncode = 0
+
+    monkeypatch.setattr(extraction.subprocess, "run", lambda *a, **k: _Proc())
+    ocr = extraction._OcrContext()
+    ocr.reset(enabled=True)
+    # Install A was exported by an earlier detection in this process.
+    ocr._export_for_pymupdf(a_real)
+    assert os.environ["PATH"].split(os.pathsep)[0] == a_real
+
+    assert ocr.ensure_tesseract() is not None
+    parts = os.environ["PATH"].split(os.pathsep)
+    assert os.path.normcase(parts[0]) == os.path.normcase(b_real)
+    assert os.path.normcase(ocr._exported_dir) == os.path.normcase(b_real)
+    assert os.environ["TESSDATA_PREFIX"] == os.path.join(b_real, "tessdata")
+
+
+def test_ensure_tesseract_exe_only_install_is_exported_for_pymupdf(tmp_path,
+                                                                  monkeypatch):
+    # HIGH: an install reachable only through TESSERACT_EXE was never exported
+    # to the process env, so PyMuPDF's in-process OCR raised "No tessdata
+    # specified and Tesseract is not installed" on every scanned page while
+    # ensure_tesseract already reported OCR as available.
+    install = tmp_path / "Tesseract-OCR"
+    tessdata = install / "tessdata"
+    tessdata.mkdir(parents=True)
+    fake = install / "tesseract.exe"
+    fake.write_bytes(b"fake tesseract binary")
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    monkeypatch.setenv("TESSERACT_EXE", str(fake))
+    monkeypatch.setenv("PATH", str(unrelated))
+    monkeypatch.setattr(extraction.shutil, "which", lambda name: None)
+    monkeypatch.delenv("TESSDATA_PREFIX", raising=False)
+
+    class _Proc:
+        stdout = b"tesseract 5.5.4"
+        stderr = b""
+        returncode = 0
+
+    monkeypatch.setattr(extraction.subprocess, "run", lambda *a, **k: _Proc())
+    ocr = extraction._OcrContext()
+    ocr.reset(enabled=True)
+
+    assert ocr.ensure_tesseract() is not None
+    assert ocr.available is True
+    exe_dir = os.path.dirname(os.path.realpath(str(fake)))
+    assert os.path.normcase(ocr.install_dir) == os.path.normcase(exe_dir)
+    assert ocr.subprocess_env()["TESSDATA_PREFIX"] == str(tessdata)
+    assert (os.path.normcase(os.environ["PATH"].split(os.pathsep)[0])
+            == os.path.normcase(exe_dir))
+    # The real resolver the OCR pass calls (get_textpage_ocr -> get_tessdata),
+    # unmocked: before the fix it raised "No tessdata specified and Tesseract
+    # is not installed" here, and every scanned page read zero words.
+    assert pymupdf.get_tessdata() == str(tessdata)
+
+
+def test_ensure_tesseract_install_without_tessdata_exports_no_prefix(
+        tmp_path, monkeypatch):
+    # POSIX shape (/usr/bin/tesseract, tessdata under share/): a datadir
+    # guessed beside the binary does not exist, and get_tessdata returns
+    # TESSDATA_PREFIX unconditionally - exporting that guess would break OCR
+    # that works today. The PATH entry alone lets PyMuPDF's own search find it.
+    install = tmp_path / "bin"
+    install.mkdir()
+    fake = install / "tesseract.exe"
+    fake.write_bytes(b"fake tesseract binary")
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    monkeypatch.setenv("TESSERACT_EXE", str(fake))
+    monkeypatch.setenv("PATH", str(unrelated))
+    monkeypatch.setattr(extraction.shutil, "which", lambda name: None)
+    monkeypatch.delenv("TESSDATA_PREFIX", raising=False)
+
+    class _Proc:
+        stdout = b"tesseract 5.5.4"
+        stderr = b""
+        returncode = 0
+
+    monkeypatch.setattr(extraction.subprocess, "run", lambda *a, **k: _Proc())
+    ocr = extraction._OcrContext()
+    ocr.reset(enabled=True)
+
+    assert ocr.ensure_tesseract() is not None
+    assert "TESSDATA_PREFIX" not in os.environ
+    assert ocr.install_dir is None
+    exe_dir = os.path.dirname(os.path.realpath(str(fake)))
+    assert (os.path.normcase(os.environ["PATH"].split(os.pathsep)[0])
+            == os.path.normcase(exe_dir))
 
 
 def _wide_window_rows(label_x):
@@ -2084,3 +2256,19 @@ def test_detect_watermark_fails_open_when_every_check_raises():
                      "watermark annotation check failed",
                      "watermark visual check failed"):
         assert expected in text
+
+
+def test_parts_header_accepts_fermi_before_item_on_one_line(tmp_path):
+    # The split search must match either order; the deleted combo regex had a
+    # FERMI-then-ITEM alternative, and nothing else pins it on one line.
+    pdf = tmp_path / "F10126106.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=2000, height=400)
+    page.insert_text((10, 40), "FERMI #" + " " * 800 + "ITEM", fontsize=8)
+    page.insert_text((10, 60), "F10126107 CHILD PART", fontsize=8)
+    doc.save(str(pdf))
+    doc.close()
+
+    entries, _method, _issues = extraction.extract_bom_entries(pdf)
+
+    assert ("F10126107", 1, "text-fallback", "CHILD PART") in entries

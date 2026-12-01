@@ -244,6 +244,31 @@ def test_files_sheet_lists_tree_only_not_orphans(tmp_path):
     assert wb["Orphans"]["A2"].value == "F10126108"
 
 
+def test_refresh_from_run_files_sheet_uses_the_passed_scan(tmp_path):
+    # The CLI walks the output tree once for the NAME fallback and hands that
+    # scan to the workbook. A re-walk inside the builder would list the PDF
+    # that is on disk (A) instead of the one the caller passed (B); the sheet
+    # is therefore proof the forwarded scan is what it renders.
+    from openpyxl import load_workbook
+
+    out = tmp_path / "out"
+    (out / "F10126106 Assembly").mkdir(parents=True)
+    (out / "F10126106 Assembly" / "F10126106.pdf").write_bytes(b"%PDF")
+    passed = tmp_path / "F10126107 Child" / "F10126107.pdf"
+
+    xlsx = fx.refresh_from_run(
+        output=str(out), run_mode="DRY-RUN", run_time="2026-12-01T10:00:00",
+        counters={"scanned": 1, "roots": 1, "copies": 0, "cycles": 0,
+                  "warnings": 0},
+        missing=[], chk=[], orphans=[], report_txt=None,
+        live={"tree": [passed], "sup": [], "orph": [], "dirs": []})
+
+    files = load_workbook(xlsx)["Files"]
+    stems = [v for v in (files.cell(row=r, column=1).value
+                         for r in range(2, files.max_row + 1)) if v]
+    assert stems == ["F10126107"]
+
+
 def test_file_link_is_relative_and_fits_hyperlink_limit(tmp_path):
     # _file_link is pure path math: no need to create the deep tree on disk.
     out = tmp_path / "out"

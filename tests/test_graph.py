@@ -583,6 +583,47 @@ def test_revision_token_accepts_two_letter_revisions():
         assert revision_token(stem) == stem.split("_")[1]
 
 
+def test_revision_token_skips_empty_separator_segments():
+    # Repeated separators ('F10126106--B' -> 'F10126106__B') must not hide
+    # the revision; non-revision tokens still are not revisions.
+    assert revision_token("F10126108__B") == "B"
+    assert revision_token("F10126108__AA") == "AA"
+    assert revision_token("F10126108__CHK") == ""
+    assert revision_token("F10126108__") == ""
+    assert revision_letter_rank("F10126108__AA") == 27
+    dummy = Path("dummy.pdf")
+    active, old = split_superseded({"F10126108_A": dummy,
+                                    "F10126108__B": dummy})
+    assert set(active) == {"F10126108__B"}
+    assert set(old) == {"F10126108_A"}
+
+
+def test_run_full_doubled_separator_keeps_the_newer_revision(tmp_path, make_pdf):
+    """A doubled separator in the export name ('F10126108--B', canonical
+    stem 'F10126108__B') must not hide the revision from placement: B ranks
+    above A, so B is the live copy and the older A is archived."""
+    from fermi_organizer.runmodes import run_full
+
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    make_pdf(in_dir / "F10126108-A.pdf", ["NAME", "Revision A part"])
+    make_pdf(in_dir / "F10126108--B.pdf", ["NAME", "Revision B part"])
+
+    logged = []
+    run_full(in_dir, tmp_path / "out", False, logged.append, jobs=1)
+    out = tmp_path / "out"
+    text = "\n".join(logged)
+
+    assert "Found 1 superseded revision(s) - will be placed in _superseded/" \
+        in text
+    assert "  F10126108__B: 0 unique FERMI# (text-fallback)" in text
+    live = [p for p in out.rglob("F10126108*.pdf")
+            if p.parent.name != "_superseded"]
+    assert len(live) == 1
+    assert live[0].name == "F10126108--B.pdf"
+    assert (out / "_superseded" / "F10126108-A.pdf").is_file()
+
+
 def test_sheet_token_is_the_public_rule():
     assert sheet_token("F10038961_A___DWG2") == "DWG2"
     assert sheet_token("F10038961___DWG1_XML2347") == "DWG1"

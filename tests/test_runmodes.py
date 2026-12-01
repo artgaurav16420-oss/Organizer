@@ -1,4 +1,5 @@
 """End-to-end run_full / run_incremental on generated PDFs (tmp dirs only)."""
+import json
 import re
 from collections import Counter
 from pathlib import Path
@@ -182,6 +183,19 @@ def _write_child(make_pdf, folder, name="Child part"):
 
 def _write_standalone(make_pdf, folder, name="Standalone part"):
     return make_pdf(folder / "F10126108.pdf", ["NAME", name])
+
+
+def _count_org_task(monkeypatch):
+    """Wrap runmodes.org_task with a counting pass-through (real extraction)."""
+    calls = []
+    real = runmodes.org_task
+
+    def counted(path):
+        calls.append(Path(path).name)
+        return real(path)
+
+    monkeypatch.setattr(runmodes, "org_task", counted)
+    return calls
 
 
 def test_run_full_empty_folder_raises(tmp_path):
@@ -504,6 +518,50 @@ def test_run_incremental_no_new_pdf_retires_archived_parked_orphan(tmp_path, mak
     assert not parked.exists()
     assert "Retired 1 orphan copy(ies)" in "\n".join(logged)
     assert ctx["orphans"] == []
+
+
+def test_run_incremental_in_place_keeps_parked_orphan(tmp_path, make_pdf):
+    # In-place run (output IS the input folder): the orphan's own source PDF
+    # sits at the output root, so scan_output_tree listed it under "tree" and
+    # retirement deleted the parked copy as "adopted" although nothing was
+    # placed (the log said 0 copies written).
+    folder = tmp_path / "in"
+    folder.mkdir()
+    _write_standalone(make_pdf, folder)
+    run_full(folder, folder, False, lambda msg: None, jobs=1)
+    parked = folder / "_orphans" / "F10126108.pdf"
+    assert parked.is_file()
+
+    logged = []
+    ctx = run_incremental(folder, folder, False, logged.append, jobs=1)
+
+    assert parked.is_file()
+    assert "Retired" not in "\n".join(logged)
+    assert ctx["orphans"] == ["F10126108"]
+    assert ctx["counters"]["copies"] == 0
+    assert (folder / "F10126108.pdf").is_file()  # original untouched
+
+
+def test_run_incremental_stray_root_pdf_does_not_retire_orphan(tmp_path, make_pdf):
+    # A stray PDF at a separate --output root is not a placed copy: it must
+    # not vouch for (and delete) an unrelated parked orphan.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    make_pdf(in_dir / "F10126106.pdf", ["NAME", "Real part"])
+    stray = make_pdf(out / "F10126150.pdf", ["NAME", "Stray part"])
+    orphans_dir = out / "_orphans"
+    orphans_dir.mkdir()
+    parked = orphans_dir / "F10126150.pdf"
+    parked.write_bytes(stray.read_bytes())
+
+    logged = []
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+
+    assert parked.is_file()
+    assert "Retired" not in "\n".join(logged)
+    assert "F10126150" in ctx["orphans"]
 
 
 def test_run_incremental_dry_run_reports_planned_orphan_retirement(tmp_path, make_pdf):
@@ -921,14 +979,271 @@ def test_run_incremental_full_refusal_places_and_parks_nothing(
 
     assert ctx["placement_refused"] is True
     assert ctx["skipped_roots"] == [("F10126106", 2)]
-    # Roots mirror full mode even on a refused run: it reports the tree's plan,
-    # not what it managed to place.
-    assert ctx["roots"] == [("F10126106", [])]
-    assert ctx["counters"]["roots"] == 1
+    # Only placed roots are the tree's top-level assemblies: the cap dropped
+    # the one root this run had, so the Roots sheet and the ROOTS KPI name a
+    # folder that was never created.
+    assert ctx["roots"] == []
+    assert ctx["counters"]["roots"] == 0
     assert not any(out.rglob("*.pdf"))
     text = "\n".join(logged)
     assert "placing 0 of 1" in text
+    assert "Root assemblies:     0" in text
+    # Nothing was placed and nothing was parked, so the batch's PDFs - the
+    # skipped root, its exclusive child and the standalone a full refusal
+    # never parks - surface under Unplaced instead of vanishing from the report.
+    assert "--- Unplaced PDFs (3) ---" in text
+    block = text.split("--- Unplaced PDFs (3) ---")[1]
+    assert "\n  F10126106\n" in block
+    assert "\n  F10126107\n" in block
+    assert "\n  F10126108\n" in block
+
+
+def test_run_incremental_skipped_root_matches_full_mode_roots_and_unplaced(
+        tmp_path, make_pdf, monkeypatch):
+    # An over-cap incremental run used to report every merged root - including
+    # one whose folder was never created - in the Roots sheet and the ROOTS
+    # KPI, and logged no Unplaced section at all, so the PDFs the cap stranded
+    # appeared nowhere. Full mode reports place_files' placed_roots and the
+    # stranded stems; the two modes must agree.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126105.pdf", [
+        "FERMI PART LIST", "F10126106 FIRST CHILD", "F10126107 SECOND CHILD",
+        "NAME", "Big parent"])
+    make_pdf(in_dir / "F10126106.pdf", ["NAME", "First child"])
+    make_pdf(in_dir / "F10126107.pdf", ["NAME", "Second child"])
+    make_pdf(in_dir / "F10126110.pdf", [
+        "FERMI PART LIST", "F10126111 KEPT CHILD", "NAME", "Small parent"])
+    make_pdf(in_dir / "F10126111.pdf", ["NAME", "Kept child"])
+    monkeypatch.setattr("fermi_organizer.fsops.MAX_PLANNED_COPIES", 4)
+    logged = []
+
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+
+    assert ctx["skipped_roots"] == [("F10126105", 3)]
+    assert ctx["roots"] == [("F10126110", [])]
+    assert ctx["counters"]["roots"] == 1
+    live = sorted(str(p.relative_to(out)) for p in out.rglob("*.pdf"))
+    assert live == [
+        str(Path("F10126110 Small parent") / "F10126110.pdf"),
+        str(Path("F10126110 Small parent") / "F10126111 Kept child" / "F10126111.pdf"),
+    ]
+    text = "\n".join(logged)
     assert "Root assemblies:     1" in text
+    assert "--- Unplaced PDFs (3) ---" in text
+    block = text.split("--- Unplaced PDFs (3) ---")[1]
+    for stem in ("F10126105", "F10126106", "F10126107"):
+        assert f"\n  {stem}\n" in block
+    assert "F10126110" not in block
+
+    full = run_full(in_dir, tmp_path / "out_full", False, lambda m: None, jobs=1)
+
+    assert full["roots"] == ctx["roots"]
+    assert full["counters"]["roots"] == ctx["counters"]["roots"]
+    full_live = sorted(str(p.relative_to(tmp_path / "out_full"))
+                       for p in (tmp_path / "out_full").rglob("*.pdf"))
+    assert full_live == live
+
+
+def test_run_incremental_all_roots_refused_is_a_placement_refusal(
+        tmp_path, make_pdf):
+    # Same tree state as test_run_full_all_roots_refused_is_a_placement_refusal,
+    # without the monkeypatch: a regular file sits where the root's folder goes,
+    # so every copy fails. The refusal flag used to track only the fan-out cap,
+    # so the CLI exited 0 over an empty tree while full mode exited 2.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    _write_parent(make_pdf, in_dir)
+    _write_child(make_pdf, in_dir)
+    (out / "F10126106 Test Parent").write_text("not a folder", encoding="utf-8")
+    logged = []
+
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+
+    assert ctx["placement_refused"] is True
+    assert not any(out.rglob("*.pdf"))
+    # Parity with full mode: a root whose every copy met a guard is not a
+    # top-level assembly, and its PDFs surface under Unplaced.
+    assert ctx["roots"] == []
+    assert ctx["counters"]["roots"] == 0
+    text = "\n".join(logged)
+    assert "FAILED 2 copy(ies)" in text
+    assert "--- Unplaced PDFs (2) ---" in text
+
+
+def test_run_incremental_parking_only_is_not_a_refusal(tmp_path, make_pdf):
+    # The backstop keys on roots handed to placement, not on total_copies: a
+    # BOM-less standalone root never reaches place_files (it is parked), so a
+    # parking-only run stays a normal run.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    _write_standalone(make_pdf, in_dir)
+    logged = []
+
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+
+    assert ctx["placement_refused"] is False
+    assert (out / "_orphans" / "F10126108.pdf").is_file()
+
+
+def _write_numbered_pair(make_pdf, folder, n, label):
+    """A parent whose BOM lists one child, on stems unique per `n`."""
+    parent = f"F1013{1000 + n:04d}"
+    child = f"F1013{2000 + n:04d}"
+    make_pdf(folder / f"{parent}.pdf", [
+        "FERMI PART LIST", f"{child} CHILD {label}", "NAME", f"Parent {label}"])
+    make_pdf(folder / f"{child}.pdf", ["NAME", f"Child {label}"])
+    return parent, child
+
+
+def test_incremental_reuses_unchanged_organized_extractions(tmp_path, make_pdf,
+                                                            monkeypatch):
+    # A delta re-reads the organized tree so its report stays whole-tree, but
+    # an unchanged tree copy costs a stat instead of a PyMuPDF open plus OCR:
+    # the second delta re-extracts only what the first one placed.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    for n in range(12):
+        _write_numbered_pair(make_pdf, in_dir, n, f"part {n}")
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    # A first delta seeds the cache from the 24 organized drawings.
+    make_pdf(in_dir / "F10129999.pdf", ["NAME", "First delta part"])
+    calls = _count_org_task(monkeypatch)
+    run_incremental(in_dir, out, False, lambda m: None, jobs=1)
+    assert len(calls) == 24
+
+    make_pdf(in_dir / "F10129998.pdf", ["NAME", "Second delta part"])
+    calls.clear()
+    logged = []
+    run_incremental(in_dir, out, False, logged.append, jobs=1)
+
+    # The 24 unchanged copies came from the cache; at most the drawings this
+    # run placed are opened (they became organized during it).
+    assert len(calls) <= 2
+    text = "\n".join(logged)
+    # The report is still whole-tree: one BOM line per organized drawing.
+    assert text.count(" BOM row(s), ") == 24
+
+
+def test_incremental_reextracts_a_changed_organized_copy(tmp_path, make_pdf,
+                                                         monkeypatch):
+    # A stale record can never decide placement: a tree copy whose bytes moved
+    # is re-extracted even though its stem and path are unchanged.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    _write_parent(make_pdf, in_dir)
+    _write_child(make_pdf, in_dir)
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    # Seed the cache.
+    _write_standalone(make_pdf, in_dir)
+    calls = _count_org_task(monkeypatch)
+    run_incremental(in_dir, out, False, lambda m: None, jobs=1)
+    assert "F10126107.pdf" in calls
+
+    child_copy = (out / "F10126106 Test Parent" / "F10126107 Child part"
+                  / "F10126107.pdf")
+    assert child_copy.is_file()
+    make_pdf(child_copy, ["NAME", "Child part", "NOTE", "changed bytes"])
+    # A new drawing, so this delta is not the zero-count early exit.
+    make_pdf(in_dir / "F10126108.pdf", ["NAME", "Later part"])
+    calls.clear()
+    run_incremental(in_dir, out, False, lambda m: None, jobs=1)
+
+    # Only the changed copy: its unchanged parent still comes from the cache.
+    assert sorted(calls) == ["F10126107.pdf"]
+
+
+def test_org_cache_is_not_written_by_a_dry_run(tmp_path, make_pdf):
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    _write_parent(make_pdf, in_dir)
+    _write_child(make_pdf, in_dir)
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    _write_standalone(make_pdf, in_dir)
+    cache = out / ".fermi_organizer_org_cache.json"
+
+    run_incremental(in_dir, out, True, lambda m: None, jobs=1)
+
+    assert not cache.exists()
+
+    run_incremental(in_dir, out, False, lambda m: None, jobs=1)
+
+    assert cache.is_file()
+
+
+def test_org_cache_corrupt_entry_is_reextracted_not_a_crash(
+        tmp_path, make_pdf):
+    # A record whose stored result is not survey_task's ten-field shape is
+    # corrupt: replaying it would raise in the unpack, so it must be treated
+    # as a miss (re-extraction), never as a wrong report.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    _write_parent(make_pdf, in_dir)
+    _write_child(make_pdf, in_dir)
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    # Seed the cache.
+    _write_standalone(make_pdf, in_dir)
+    run_incremental(in_dir, out, False, lambda m: None, jobs=1)
+    cache = out / ".fermi_organizer_org_cache.json"
+    raw = json.loads(cache.read_text(encoding="utf-8"))
+    raw["stems"]["F10126107"]["result"] = []
+    cache.write_text(json.dumps(raw), encoding="utf-8")
+
+    make_pdf(in_dir / "F10126108.pdf", ["NAME", "Later part"])
+    logged = []
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+
+    # The corrupt record was re-extracted, and its decisions are reported.
+    assert any(line.startswith("  F10126107: ") and " BOM row(s), " in line
+               for line in logged)
+    assert ctx["placement_refused"] is False
+    assert not any("WARNING: organized-extraction cache" in line for line in logged)
+
+
+def test_cached_organized_ocr_event_still_lists_the_drawing_as_scanned(
+        tmp_path, make_pdf, monkeypatch):
+    # An image-only organized drawing is recorded as scanned by _scan_organized
+    # through OCR.events, not by its extraction result. A cache hit skips the
+    # open, so the stored OCR event must be replayed or the Scanned sheet (and
+    # the OCR-named NAME vote) loses the drawing on every warm run.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    _write_parent(make_pdf, in_dir)
+    doc = pymupdf.open()
+    doc.new_page()
+    doc.save(str(in_dir / "F10126107.pdf"))
+    doc.close()
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    # Seed the cache.
+    _write_standalone(make_pdf, in_dir)
+    run_incremental(in_dir, out, False, lambda m: None, jobs=1)
+
+    make_pdf(in_dir / "F10126108.pdf", ["NAME", "Later part"])
+    # The run-scoped OCR context outlives an in-process run, so its events and
+    # memos would otherwise answer for the tree copy no matter what the cache
+    # replay does. Reset them: only a replay keyed the way doc_key keys events
+    # can put the drawing back on the Scanned list.
+    extraction.OCR.reset(enabled=False)
+    calls = _count_org_task(monkeypatch)
+    logged = []
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+
+    assert "F10126107.pdf" not in calls
+    assert ("F10126107", [1]) in ctx["scanned"]
+    # Replayed, not re-read: the drawing is listed, but its cached event adds
+    # no OCR-report line (or seconds) to a run that did not OCR it.
+    assert extraction.OCR.events
+    assert not any("f10126107" in line.lower()
+                   for line in extraction.OCR.report_lines())
 
 
 def test_run_incremental_precheck_ignores_phantom_cycle_fanout(
@@ -1635,6 +1950,41 @@ def test_run_incremental_new_child_under_every_organized_parent(tmp_path, make_p
             / "F10126109.pdf").is_file()
 
 
+def test_run_incremental_diamond_child_gets_direct_copy_under_claimant(
+        tmp_path, make_pdf):
+    # F10126106's BOM lists F10126107 and F10126108 directly; F10126107's BOM
+    # lists F10126108. Both arrive in ONE batch: F10126108 must land at its
+    # nested path under F10126107 AND directly under F10126106, exactly as a
+    # full rebuild (and two separate batches) produce - the tree must not
+    # depend on batch grouping.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126106.pdf", [
+        "FERMI PART LIST", "F10126107 SUB ASSY", "F10126108 CHILD PART",
+        "NAME", "Parent part"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+
+    make_pdf(in_dir / "F10126107.pdf", [
+        "FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Sub assy"])
+    make_pdf(in_dir / "F10126108.pdf", ["NAME", "Child part"])
+    ctx = run_incremental(in_dir, out, False, lambda m: None, jobs=1)
+
+    parent = out / "F10126106 Parent part"
+    assert (parent / "F10126107 Sub assy" / "F10126108 Child part"
+            / "F10126108.pdf").is_file()
+    assert (parent / "F10126108 Child part" / "F10126108.pdf").is_file()
+    assert ctx["counters"]["copies"] == 3
+
+    full = tmp_path / "full"
+    run_full(in_dir, full, False, lambda m: None, jobs=1)
+
+    def shape(root):
+        return sorted(str(p.relative_to(root)) for p in root.rglob("*.pdf"))
+
+    assert shape(out) == shape(full)
+
+
 def test_run_incremental_failed_swap_places_revision_as_new(tmp_path, make_pdf,
                                                             monkeypatch):
     # A failed supersede swap must not mark the new revision organized: its
@@ -1997,7 +2347,12 @@ def test_incremental_dry_run_logs_stale_rename_without_touching_it(tmp_path, mak
     stale.mkdir()
     make_pdf(stale / "F10126106.pdf",
              ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Parent"])
-    make_pdf(stale / "F10126107.pdf", ["NAME", "Child part"])
+    # The child sits in its own subfolder, exactly like the non-dry sibling
+    # above: a drawing directly in the stale folder would make it shared, and a
+    # shared folder is never renamed after one of its drawings.
+    stale_child = stale / "F10126107 Stale child"
+    stale_child.mkdir()
+    make_pdf(stale_child / "F10126107.pdf", ["NAME", "Child part"])
     in_dir = tmp_path / "in"
     in_dir.mkdir()
     make_pdf(in_dir / "F10126200.pdf",
@@ -3025,3 +3380,424 @@ def test_finish_repair_promotions_keeps_the_source_when_unlink_fails(
     assert src.exists()
     assert any("could not remove promoted archive copy" in line
                for line in logged)
+
+
+def test_run_incremental_sheet_set_bump_supersedes_every_sheet(tmp_path, make_pdf):
+    # H3: a revision bump that arrives as a whole sheet set must pair each new
+    # sheet with the SAME sheet in the tree. Pairing every new sheet against one
+    # organized copy archived one sheet and left the others as "no organized
+    # copy", which parked them in _orphans/.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    sheets = [("1", "F10126107", "Child one"), ("2", "F10126108", "Child two")]
+    for sheet, child, child_name in sheets:
+        make_pdf(in_dir / f"F10126106_A___DWG{sheet}.pdf",
+                 ["FERMI PART LIST", f"{child} CHILD PART", "NAME",
+                  f"Sheet {child_name}"])
+        make_pdf(in_dir / f"{child}.pdf", ["NAME", child_name])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    assert sorted(p.name for p in out.rglob("F10126106_A_*.pdf")) == [
+        "F10126106_A___DWG1.pdf", "F10126106_A___DWG2.pdf"]
+
+    for sheet, child, child_name in sheets:
+        make_pdf(in_dir / f"F10126106_B___DWG{sheet}.pdf",
+                 ["FERMI PART LIST", f"{child} CHILD PART", "NAME",
+                  f"Sheet {child_name}"])
+    logged = []
+    run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    live = {p.name for p in out.rglob("F10126106_*.pdf")
+            if p.parent.name != "_superseded"}
+    assert live == {"F10126106_B___DWG1.pdf", "F10126106_B___DWG2.pdf"}
+    archived = {p.name for p in (out / "_superseded").glob("F10126106_*.pdf")}
+    assert archived == {"F10126106_A___DWG1.pdf", "F10126106_A___DWG2.pdf"}
+    assert "2 organized revision(s) superseded in place" in text
+    assert "no organized copy of F10126106" not in text
+
+
+def test_run_incremental_supersede_targets_the_same_sheet(tmp_path, make_pdf):
+    # H3/M5: one sheet's revision bump archives only that sheet. The sibling
+    # sheet is a different drawing, not an old revision of this one, and its
+    # folder (with its child subtree) must not be touched.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126105_A.pdf", ["NAME", "Other root"])
+    make_pdf(in_dir / "F10126106_A___DWG1.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Sheet one"])
+    make_pdf(in_dir / "F10126106_A___DWG2.pdf",
+             ["FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Sheet two"])
+    make_pdf(in_dir / "F10126107.pdf", ["NAME", "Child one"])
+    make_pdf(in_dir / "F10126108.pdf", ["NAME", "Child two"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    sheet_two = out / "F10126106 Sheet two"
+    assert (sheet_two / "F10126106_A___DWG2.pdf").is_file()
+    assert (sheet_two / "F10126108 Child two" / "F10126108.pdf").is_file()
+
+    make_pdf(in_dir / "F10126106_B___DWG2.pdf",
+             ["FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Sheet two"])
+    logged = []
+    run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    assert (out / "F10126106 Sheet one" / "F10126106_A___DWG1.pdf").is_file()
+    assert (sheet_two / "F10126106_B___DWG2.pdf").is_file()
+    assert not (sheet_two / "F10126106_A___DWG2.pdf").exists()
+    assert (sheet_two / "F10126108 Child two" / "F10126108.pdf").is_file()
+    assert sorted(p.name for p in (out / "_superseded").glob("*.pdf")) == \
+        ["F10126106_A___DWG2.pdf"]
+    assert "folder name not normalized" not in text
+
+
+def test_run_incremental_chk_is_archived_against_a_sheeted_live_base(
+        tmp_path, make_pdf):
+    # A CHK for a base whose live copy is a sheet set (no plain stem) still
+    # ranks below the approved sheets: it is archived, never left live, and
+    # never reported as a drawing to fetch.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126106_A___DWG1.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Sheet one"])
+    make_pdf(in_dir / "F10126106_A___DWG2.pdf",
+             ["FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Sheet two"])
+    make_pdf(in_dir / "F10126107.pdf", ["NAME", "Child one"])
+    make_pdf(in_dir / "F10126108.pdf", ["NAME", "Child two"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+
+    make_pdf(in_dir / "F10126106__CHK.pdf", ["NAME", "Unapproved twin"])
+    logged = []
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    assert (out / "_superseded" / "F10126106__CHK.pdf").is_file()
+    assert not [p for p in out.rglob("F10126106__CHK.pdf")
+                if p.parent.name != "_superseded"]
+    assert "UNAPPROVED CHK" in text
+    assert ctx["chk"] == []
+
+
+def test_run_incremental_new_sheet_lands_beside_its_siblings(tmp_path, make_pdf):
+    # A sheet the tree does not hold is a new drawing, not a revision of the
+    # sibling that shares its base: nothing is archived, and both existing
+    # sheets keep their folder and child subtree.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126106_A___DWG1.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Sheet one"])
+    make_pdf(in_dir / "F10126106_A___DWG2.pdf",
+             ["FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Sheet two"])
+    make_pdf(in_dir / "F10126107.pdf", ["NAME", "Child one"])
+    make_pdf(in_dir / "F10126108.pdf", ["NAME", "Child two"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+
+    make_pdf(in_dir / "F10126106_B___DWG3.pdf",
+             ["FERMI PART LIST", "F10126109 CHILD PART", "NAME", "Sheet three"])
+    make_pdf(in_dir / "F10126109.pdf", ["NAME", "Child three"])
+    logged = []
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    live = {p.name: p for p in out.rglob("F10126106_*.pdf")
+            if p.parent.name != "_superseded"}
+    assert set(live) == {"F10126106_A___DWG1.pdf", "F10126106_A___DWG2.pdf",
+                         "F10126106_B___DWG3.pdf"}
+    assert live["F10126106_B___DWG3.pdf"].parent.name == "F10126106 Sheet three"
+    assert (live["F10126106_B___DWG3.pdf"].parent / "F10126109 Child three"
+            / "F10126109.pdf").is_file()
+    assert not (out / "_superseded").exists() or \
+        not list((out / "_superseded").glob("F10126106_*.pdf"))
+    assert "supersedes organized" not in text
+    assert ctx["placement_refused"] is False
+
+
+def test_run_incremental_sheet_set_over_one_untokened_copy(tmp_path, make_pdf):
+    # One untokened tree copy can stand in for the first sheet of a set, but
+    # only for one: re-offering the consumed stem made the second swap hit an
+    # empty stem ("placing as a new PDF") instead of landing beside the first.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126106_A.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Plain sheet"])
+    make_pdf(in_dir / "F10126107.pdf", ["NAME", "Child one"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    assert (out / "F10126106 Plain sheet" / "F10126106_A.pdf").is_file()
+
+    make_pdf(in_dir / "F10126106_B___DWG1.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Plain sheet"])
+    make_pdf(in_dir / "F10126106_B___DWG2.pdf",
+             ["FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Second sheet"])
+    make_pdf(in_dir / "F10126108.pdf", ["NAME", "Child two"])
+    logged = []
+    run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    live = {p.name for p in out.rglob("F10126106_*.pdf")
+            if p.parent.name != "_superseded"}
+    assert live == {"F10126106_B___DWG1.pdf", "F10126106_B___DWG2.pdf"}
+    assert (out / "_superseded" / "F10126106_A.pdf").is_file()
+    assert text.count("supersedes organized F10126106_A") == 1
+    assert "no organized copy" not in text
+
+
+def test_run_incremental_lists_a_failed_copy_under_unplaced(
+        tmp_path, make_pdf, monkeypatch):
+    # A copy a guard refused under a root that DID place leaves no trace in
+    # graph reachability, so incremental must pass place_files' failed set or
+    # the stem appears under neither Roots nor Unplaced.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    _write_parent(make_pdf, in_dir)
+    _write_child(make_pdf, in_dir)
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+
+    make_pdf(in_dir / "F10126109.pdf", [
+        "FERMI PART LIST", "F10126110 MIDDLE PART", "F10126111 LOST PART",
+        "NAME", "New assembly"])
+    make_pdf(in_dir / "F10126110.pdf", ["NAME", "Middle part"])
+    make_pdf(in_dir / "F10126111.pdf", ["NAME", "Lost part"])
+    real = fsops._copy_atomic
+
+    def flaky(src, dst, root):
+        if Path(dst).name == "F10126111.pdf":
+            raise OSError("disk full")
+        return real(src, dst, root)
+
+    monkeypatch.setattr(fsops, "_copy_atomic", flaky)
+    logged = []
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    assert ctx["placement_refused"] is False
+    assert "--- Unplaced PDFs" in text
+    unplaced = text.split("--- Unplaced PDFs", 1)[1]
+    assert "F10126111" in unplaced
+    assert "F10126110" not in unplaced
+
+
+def test_org_cache_fingerprint_tracks_every_input(monkeypatch):
+    # A constant fingerprint (or one missing a field) replays stale records
+    # after a release, a PyMuPDF bump, or a Tesseract install.
+    from fermi_organizer.extraction import OCR
+
+    base = runmodes._org_cache_fingerprint()
+    variants = [
+        ("ORG_CACHE_VERSION", runmodes.ORG_CACHE_VERSION + 1),
+        ("PDF_ENGINE_VERSION", "0.0.0-test"),
+        ("_EXTRACTION_DIGEST", "0000000000000000"),
+    ]
+    for name, value in variants:
+        monkeypatch.setattr(runmodes, name, value)
+        assert runmodes._org_cache_fingerprint() != base, name
+        monkeypatch.undo()
+    monkeypatch.setattr(OCR, "available", not OCR.available)
+    assert runmodes._org_cache_fingerprint() != base, "OCR.available"
+    monkeypatch.undo()
+    monkeypatch.setattr(OCR, "version", "9.9.9-test")
+    assert runmodes._org_cache_fingerprint() != base, "OCR.version"
+
+
+def test_extraction_digest_covers_extraction_and_config():
+    # config.py holds the regexes and tolerances that shape a record, so a
+    # digest over extraction.py alone would replay stale decisions.
+    import hashlib
+
+    pkg = Path(runmodes.__file__).parent
+    digest = hashlib.sha256()
+    for name in ("extraction.py", "config.py"):
+        digest.update(name.encode("utf-8"))
+        digest.update((pkg / name).read_bytes())
+
+    assert runmodes._extraction_digest() == digest.hexdigest()[:16]
+
+
+def test_run_incremental_shared_child_survives_a_two_sheet_bump(tmp_path, make_pdf):
+    # Two sheets of one revision bump both list the same child, whose only
+    # copy sits under a third parent. The first claim moves it under that
+    # sheet (the documented supersede rule); the second must see the moved
+    # folder and COPY for its own sheet, not refuse with "could not list
+    # folder" against a path that no longer exists.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126105.pdf",
+             ["FERMI PART LIST", "F10126111 CHILD PART", "NAME", "Holder"])
+    make_pdf(in_dir / "F10126106_A___DWG1.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Sheet one"])
+    make_pdf(in_dir / "F10126106_A___DWG2.pdf",
+             ["FERMI PART LIST", "F10126108 CHILD PART", "NAME", "Sheet two"])
+    for stem, name in (("F10126107", "Child one"), ("F10126108", "Child two"),
+                       ("F10126111", "Shared child")):
+        make_pdf(in_dir / f"{stem}.pdf", ["NAME", name])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+
+    make_pdf(in_dir / "F10126106_B___DWG1.pdf",
+             ["FERMI PART LIST", "F10126111 CHILD PART", "NAME", "Sheet one"])
+    make_pdf(in_dir / "F10126106_B___DWG2.pdf",
+             ["FERMI PART LIST", "F10126111 CHILD PART", "NAME", "Sheet two"])
+    logged = []
+    run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    holders = sorted(p.parent.parent.name for p in out.rglob("F10126111.pdf"))
+    assert holders == ["F10126106 Sheet one", "F10126106 Sheet two"], holders
+    assert "could not list folder" not in text
+
+
+def test_run_incremental_does_not_report_a_copied_stem_as_unplaced(tmp_path, make_pdf):
+    # A shared child refused under one claimant and copied under another is in
+    # the tree, so it is not unplaced. The failure set is shared across the
+    # per-claimant place_files calls, so the copy must clear it.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    for stem, name in (("F10190001", "Parent A"), ("F10190002", "Parent B")):
+        make_pdf(in_dir / f"{stem}.pdf",
+                 ["FERMI PART LIST", "F10190003 CHILD PART", "NAME", name])
+    make_pdf(in_dir / "F10190003.pdf", ["NAME", "Shared child"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    # A stray file where the child folder belongs under Parent A: that mkdir
+    # fails, while the copy under Parent B still lands.
+    for parent in ("F10190001 Parent A", "F10190002 Parent B"):
+        folder = out / parent / "F10190003 Shared child"
+        (folder / "F10190003.pdf").unlink()
+        folder.rmdir()
+    (out / "F10190001 Parent A" / "F10190003 Shared child").write_text(
+        "not a folder", encoding="utf-8")
+
+    logged = []
+    ctx = run_incremental(in_dir, out, False, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    assert (out / "F10190002 Parent B" / "F10190003 Shared child"
+            / "F10190003.pdf").is_file()
+    assert "--- Unplaced PDFs" not in text, text
+    assert ctx["placement_refused"] is False
+
+
+def test_organized_cache_rejects_a_malformed_ocr_record(tmp_path, make_pdf):
+    # A corrupted sidecar must force re-extraction, not raise out of the run:
+    # `dict(rec["ocr"], secs=0.0)` on a non-mapping is an uncaught TypeError.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126106.pdf",
+             ["FERMI PART LIST", "F10126107 CHILD PART", "NAME", "Parent"])
+    make_pdf(in_dir / "F10126107.pdf", ["NAME", "Child"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    make_pdf(in_dir / "F10126108.pdf", ["NAME", "Trigger"])
+    run_incremental(in_dir, out, False, lambda m: None, jobs=1)
+
+    cache = out / runmodes.ORG_CACHE_NAME
+    data = json.loads(cache.read_text(encoding="utf-8"))
+    for rec in data["stems"].values():
+        rec["ocr"] = "not a mapping"
+    cache.write_text(json.dumps(data), encoding="utf-8")
+
+    make_pdf(in_dir / "F10126109.pdf", ["NAME", "Trigger two"])
+    logged = []
+    run_incremental(in_dir, out, False, logged.append, jobs=1)
+    assert any("re-extracting" in line for line in logged), logged
+
+
+def test_org_cache_key_sees_a_same_stat_replacement(tmp_path):
+    # A restore that puts the old size and mtime back is invisible to
+    # (size, mtime). The key also carries ctime, which no user-space tool sets
+    # back (POSIX inode change time, Windows creation time of the replaced
+    # file), so the stale record cannot win.
+    import os as _os
+    import time as _time
+
+    pdf = tmp_path / "F10126106.pdf"
+    pdf.write_bytes(b"%PDF-1.4 old")
+    before = runmodes._org_cache_key(pdf)
+    st = _os.stat(pdf)
+    # Windows creation times advance with the system clock tick (~15.6 ms):
+    # two files written back to back can share one, so wait for the next.
+    _time.sleep(0.06)
+    staging = tmp_path / "replacement.pdf"
+    staging.write_bytes(b"%PDF-1.4 new")
+    _os.utime(staging, ns=(st.st_atime_ns, st.st_mtime_ns))
+    _os.replace(staging, pdf)
+    after = runmodes._org_cache_key(pdf)
+
+    # Size and mtime alone cannot tell these files apart...
+    assert after[:2] == before[:2]
+    # ...and ctime does, so the record is a miss and the copy is re-extracted.
+    assert after != before
+
+
+def test_incremental_dry_run_second_superseder_copies_the_child(tmp_path,
+                                                                make_pdf):
+    # Two superseding revisions list one child the tree holds once, under a
+    # third parent. Nothing moves in a dry run, so the second claimant must
+    # still see the child where it is and log the copy it will make.
+    # Remapping the index to the plan's path made it read as unlistable and
+    # silently dropped the copy.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126105.pdf", [
+        "FERMI PART LIST", "F10126150 SHARED PART", "NAME", "Parent P"])
+    # Two roots, so each has an organized folder for its revision to replace.
+    make_pdf(in_dir / "F10126106.pdf", [
+        "FERMI PART LIST", "F10126160 OTHER PART", "NAME", "Parent A"])
+    make_pdf(in_dir / "F10126107.pdf", [
+        "FERMI PART LIST", "F10126160 OTHER PART", "NAME", "Parent B"])
+    make_pdf(in_dir / "F10126150.pdf", ["NAME", "Shared part"])
+    make_pdf(in_dir / "F10126160.pdf", ["NAME", "Other part"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+    assert (out / "F10126105 Parent P" / "F10126150 Shared part"
+            / "F10126150.pdf").is_file()
+
+    make_pdf(in_dir / "F10126106_B.pdf", [
+        "FERMI PART LIST", "F10126150 SHARED PART", "NAME", "Parent A rev B"])
+    make_pdf(in_dir / "F10126107_B.pdf", [
+        "FERMI PART LIST", "F10126150 SHARED PART", "NAME", "Parent B rev B"])
+
+    logged = []
+    run_incremental(in_dir, out, True, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    assert "supersedes organized F10126106" in text, text
+    assert "could not list folder" not in text, text
+    assert any(line.startswith("  [DRY-RUN] copy")
+               and "F10126150 Shared part" in line
+               for line in logged), text
+
+
+def test_supersede_move_refuses_a_folder_holding_a_sibling_sheet(tmp_path,
+                                                                 make_pdf):
+    # A hand-made tree can hold two sheets of one base in one folder. ___DWG2
+    # is a distinct live drawing, and the plan gives each sheet its own
+    # folder: carrying it under this parent would move it off-plan.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    out = tmp_path / "out"
+    make_pdf(in_dir / "F10126105.pdf", [
+        "FERMI PART LIST", "F10126150 SHARED PART", "NAME", "Parent P"])
+    make_pdf(in_dir / "F10126106.pdf", [
+        "FERMI PART LIST", "F10126160 OTHER PART", "NAME", "Parent A"])
+    make_pdf(in_dir / "F10126150.pdf", ["NAME", "Shared part"])
+    make_pdf(in_dir / "F10126160.pdf", ["NAME", "Other part"])
+    run_full(in_dir, out, False, lambda m: None, jobs=1)
+
+    child_folder = out / "F10126105 Parent P" / "F10126150 Shared part"
+    make_pdf(child_folder / "F10126150___DWG2.pdf", ["NAME", "Shared part"])
+
+    make_pdf(in_dir / "F10126106_B.pdf", [
+        "FERMI PART LIST", "F10126150 SHARED PART", "NAME", "Parent A rev B"])
+    logged = []
+    run_incremental(in_dir, out, True, logged.append, jobs=1)
+    text = "\n".join(logged)
+
+    assert "supersedes organized F10126106" in text, text
+    assert "folder shared with F10126150___DWG2.pdf" in text, text
+    assert not any(line.startswith("  [DRY-RUN] move")
+                   and "F10126150 Shared part" in line
+                   for line in logged), text

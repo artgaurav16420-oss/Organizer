@@ -97,14 +97,23 @@ def test_run_lock_fresh_or_garbage_refused(tmp_path):
         acquire_run_lock(out, False, lambda m: None)
 
 
-def test_run_lock_missing_output_dir_skips_silently(tmp_path):
-    # No tree yet (first dry-run): nothing to protect, and dry-run must not
-    # create the folder — skip with no log lines (golden-log contract).
+def test_run_lock_creates_missing_output_dir_and_locks(tmp_path):
+    # A missing output folder is not "nothing to protect": the post-work
+    # read-modify-writes the shared workbook + history sidecar there, so the
+    # folder is created up front and the lock covers those writes. Silent
+    # (golden-log contract).
+    out = tmp_path / "fresh"
     logged = []
-    lock = acquire_run_lock(tmp_path / "nope", False, logged.append)
-    assert lock is None
+
+    lock = acquire_run_lock(out, True, logged.append)
+
+    assert lock is not None and lock.parent == out and lock.is_file()
+    with pytest.raises(RunLockedError):
+        acquire_run_lock(out, True, logged.append)
+    release_run_lock(lock)
     assert logged == []
-    assert not (tmp_path / "nope").exists()
+    assert out.is_dir()
+    assert not (out / RUN_LOCK_NAME).exists()
 
 
 def test_run_lock_heartbeat_refreshes_while_held(tmp_path, monkeypatch):
@@ -576,10 +585,21 @@ def test_scan_output_tree_categorizes_by_system_dir(tmp_path):
     out = scan_output_tree(tmp_path)
 
     assert set(out) == {"tree", "sup", "orph"}
-    assert set(out["tree"]) == {tree_pdf, root_pdf}
+    assert set(out["tree"]) == {tree_pdf}
+    # A PDF at the output root was never placed there (place_files writes
+    # into stem folders only): in-place runs leave input originals at the root.
+    assert root_pdf not in out["tree"] + out["sup"] + out["orph"]
     assert out["sup"] == [sup_pdf]
     assert out["orph"] == [orph_pdf]
     assert hidden_pdf not in out["tree"] + out["sup"] + out["orph"]
+
+    # The categorization has one implementation: walk_output_tree. The scan is
+    # that walk without 'dirs', which the workbook reads from the same pass.
+    walk = treescan.walk_output_tree(tmp_path)
+    assert {k: walk[k] for k in ("tree", "sup", "orph")} == out
+    assert set(walk["dirs"]) == {
+        tmp_path / "F10126106 Assembly", tmp_path / "_superseded",
+        tmp_path / "_orphans", tmp_path / "_scratch"}
 
 
 def test_build_pdf_index_classification_warnings_and_order(tmp_path):
@@ -2374,6 +2394,103 @@ def test_deep_folder_removal_uses_a_prefixed_root(tmp_path):
     assert not fsops._exists(deep)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="long-path behaviour is Windows-specific")
+def test_run_lock_ownership_reads_past_max_path(tmp_path, monkeypatch):
+    # The lock is created and utime'd through the prefixed view but was read
+    # with plain Path.read_bytes(): at 260+ units the read went blind, every
+    # caller read "stolen" (fail closed), and the run aborted at its first
+    # lock check leaving a lock no later run could steal. Root at 238 units
+    # puts the lock itself at exactly 260, the first unit needing the prefix.
+    import shutil
+
+    root = tmp_path / ("o" * (238 - fsops.path_units(tmp_path) - 1))
+    root.mkdir()
+    assert fsops.path_units(root) == 238, fsops.path_units(root)
+    assert fsops.path_units(root / RUN_LOCK_NAME) == 260
+    # Emulate a host with LongPathsEnabled off, where the unprefixed view is
+    # blind past 260 units (GitHub's Windows runner has long paths enabled, so
+    # without this the defect is invisible). The fixed code opens the prefixed
+    # path, so it never goes through Path.read_bytes.
+    real_read_bytes = Path.read_bytes
+
+    def blind_read_bytes(self):
+        if str(treescan.native(self)) != str(self):
+            raise FileNotFoundError(2, "blind to long paths", str(self))
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", blind_read_bytes)
+    logged = []
+    held = []
+    try:
+        lock = acquire_run_lock(root, False, logged.append)
+        assert lock is not None
+        held.append(lock)
+        assert run_lock_lost(lock) is False
+        assert fsops._heartbeat_beat(lock, fsops._heartbeats[str(lock)][3]) is True
+        release_run_lock(lock)
+        held.remove(lock)
+        assert not fsops._exists(root / RUN_LOCK_NAME)
+
+        # A leftover lock must not lock the tree out: the next run acquires.
+        lock2 = acquire_run_lock(root, False, logged.append)
+        assert lock2 is not None
+        held.append(lock2)
+        release_run_lock(lock2)
+        held.remove(lock2)
+        assert not fsops._exists(root / RUN_LOCK_NAME)
+    finally:
+        # An assertion above can abort before the release, and deleting the
+        # tree alone would leave the heartbeat thread and its _heartbeats
+        # entry alive for the rest of the process.
+        for held_lock in held:
+            release_run_lock(held_lock)
+        shutil.rmtree("\\\\?\\" + str(tmp_path), ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="long-path behaviour is Windows-specific")
+def test_run_lock_protects_an_output_root_past_max_path(tmp_path, monkeypatch):
+    # "Is there a tree to protect?" was asked with Path.is_dir(), which is
+    # blind past 260 units: a long output root read as absent, acquire_run_lock
+    # returned None, and the run mutated the tree under no lock at all.
+    import shutil
+
+    root = tmp_path / ("o" * (262 - fsops.path_units(tmp_path) - 1))
+    os.makedirs(fsops._native(root))
+    assert fsops.path_units(root) == 262, fsops.path_units(root)
+    real_is_dir = Path.is_dir
+
+    def blind_is_dir(self):
+        if str(treescan.native(self)) != str(self):
+            return False
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", blind_is_dir)
+    real_read_bytes = Path.read_bytes
+
+    def blind_read_bytes(self):
+        if str(treescan.native(self)) != str(self):
+            raise FileNotFoundError(2, "blind to long paths", str(self))
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", blind_read_bytes)
+    held = []
+    try:
+        lock = acquire_run_lock(root, False, lambda m: None)
+        assert lock is not None, "a long output root must still take the lock"
+        held.append(lock)
+        assert run_lock_lost(lock) is False
+        release_run_lock(lock)
+        held.remove(lock)
+        assert not fsops._exists(root / RUN_LOCK_NAME)
+    finally:
+        # An assertion above can abort before the release, and deleting the
+        # tree alone would leave the heartbeat thread and its _heartbeats
+        # entry alive for the rest of the process.
+        for held_lock in held:
+            release_run_lock(held_lock)
+        shutil.rmtree("\\\\?\\" + str(tmp_path), ignore_errors=True)
+
+
 def test_longest_dest_path_refuses_an_unlistable_subtree(tmp_path, monkeypatch):
     # rglob swallows a scandir error and reports an unreadable folder as empty,
     # which reads as "shortest possible path" and lets a rename pass MAX_PATH
@@ -2609,3 +2726,44 @@ def test_place_files_builds_one_copy_counter(tmp_path, monkeypatch):
                         {"F10126106": pdf}, folder, True, lambda m: None)
     assert total == 1
     assert len(calls) == 1, f"copy counter built {len(calls)} times"
+
+
+def test_run_lock_uncreatable_output_raises_lock_unavailable(tmp_path, monkeypatch):
+    # The documented "uncreatable output exits 1" depends on the mapping: a
+    # bare OSError would escape a caller's `except LockUnavailableError`.
+    def boom(*_args, **_kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(fsops.os, "makedirs", boom)
+    with pytest.raises(LockUnavailableError):
+        acquire_run_lock(tmp_path / "uncreatable", False, lambda m: None)
+
+
+def test_move_folder_refuses_a_nested_pdf_the_plan_files_elsewhere(tmp_path):
+    # A nested tree is this drawing's by construction only for a tree this
+    # tool built. With a plan, a nested PDF the plan files outside the
+    # destination is another drawing's file, and the move would bury it under
+    # a folder its plan never names.
+    out = tmp_path / "out"
+    folder = out / "F10126106 PARENT PART"
+    child = folder / "F10126107 CHILD PART"
+    child.mkdir(parents=True)
+    (folder / "F10126106.pdf").write_bytes(b"parent")
+    (child / "F10126107.pdf").write_bytes(b"child")
+    target = out / "F10126106 RENAMED PART"
+    planned = {
+        "F10126106": [("F10126106 RENAMED PART",)],
+        # The plan files the child under a different parent entirely.
+        "F10126107": [("OtherParent", "F10126107 CHILD PART")],
+    }
+
+    logged = []
+    moved = {}
+    assert fsops._move_folder("F10126106", folder, target, out, False,
+                              logged.append, moved, {}, None,
+                              planned=planned) is False
+
+    assert folder.is_dir()
+    assert not target.exists()
+    assert moved == {}
+    assert "folder shared with F10126107.pdf" in "\n".join(logged)

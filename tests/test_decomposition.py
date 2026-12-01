@@ -579,6 +579,31 @@ def test_normalize_walks_each_directory_once(tmp_path, make_pdf, monkeypatch):
     assert len(set(seen)) == 2, seen
 
 
+def test_normalize_never_renames_a_folder_shared_with_another_drawing(
+        tmp_path, make_pdf):
+    # Normalization renamed a folder after whichever stem's candidate it visited
+    # first, so a hand-made folder holding two drawings got one drawing's name
+    # and every later repair renamed it again (the reported churn).
+    out = tmp_path / "out"
+    folder = out / "F10126999 Parent part"
+    folder.mkdir(parents=True)
+    make_pdf(folder / "F10126999.pdf", ["NAME", "Parent part"])
+    make_pdf(folder / "F10197062.pdf", ["NAME", "Child part"])
+    organized = {"F10126999": [folder / "F10126999.pdf"],
+                 "F10197062": [folder / "F10197062.pdf"]}
+    names = {"F10126999": "F10126999 Parent part",
+             "F10197062": "F10197062 Child part"}
+    logged = []
+
+    renamed = normalize_folder_names(organized, names, out, False,
+                                     logged.append, {})
+
+    assert renamed == 0
+    assert folder.is_dir()
+    assert not (out / "F10197062 Child part").exists()
+    assert any("folder shared with F10126999.pdf" in m for m in logged)
+
+
 def test_copy_org_child_tree_leaves_a_preexisting_staging_tree(tmp_path, make_pdf):
     # A PID can be reused and a crashed run can leave a partial tree at the
     # staging name. A failed copytree must not delete it: it is not ours.
@@ -649,3 +674,34 @@ def test_organized_child_adoption_counts_utf16_units(tmp_path, monkeypatch):
     assert (copies, moves) == (0, 0)
     assert any("path too long" in m for m in logged)
 
+
+
+def test_adopt_one_org_child_refuses_a_same_name_sibling_planned_elsewhere(
+        tmp_path, make_pdf):
+    # Two drawings can share a folder NAME under different parents. With a
+    # plan, the shared-folder guard is the exact planned path: a sibling the
+    # plan files under ANOTHER parent is not this folder's to carry, even
+    # though both drawings would be named the same folder.
+    out = tmp_path / "out"
+    top = out / "F10126107 Child assembly"
+    top.mkdir(parents=True)
+    make_pdf(top / "F10126107.pdf", ["NAME", "Child assembly"])
+    make_pdf(top / "F10126150.pdf", ["NAME", "Child assembly"])
+    organized = {"F10126107": [top / "F10126107.pdf"],
+                 "F10126150": [top / "F10126150.pdf"]}
+    folder_names = {"F10126107": "Child assembly",
+                    "F10126150": "Child assembly"}
+    planned = {
+        "F10126107": [("NewParent", "Child assembly")],
+        "F10126150": [("OtherParent", "Child assembly")],
+    }
+
+    logged = []
+    copies, moves = _adopt_one_org_child(
+        "F10126107", out / "NewParent", organized, {}, out, False,
+        logged.append, folder_names=folder_names, planned=planned)
+
+    assert (copies, moves) == (0, 0)
+    assert top.is_dir()
+    assert not (out / "NewParent" / "Child assembly").exists()
+    assert "folder shared with F10126150.pdf" in "\n".join(logged)

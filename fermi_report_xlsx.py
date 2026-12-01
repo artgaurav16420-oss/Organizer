@@ -621,8 +621,12 @@ def _resolve_names(names_raw, live, extra=()):
 
 
 
-def build_workbook(path, ctx: WorkbookContext, log=None):
+def build_workbook(path, ctx: WorkbookContext, log=None, live=None):
     """Build/refresh the live workbook at `path`; returns it (None without openpyxl).
+
+    `live` is a precomputed `treescan.walk_output_tree` result. The CLI has
+    already walked the tree to fill the NAME fallback, so it passes that scan
+    here instead of the workbook enumerating the same tree again.
 
     Context keys read (17): output, run_mode, run_time,
     counters{scanned,roots,copies,cycles,warnings}, missing[(stem,val)...],
@@ -659,7 +663,7 @@ def build_workbook(path, ctx: WorkbookContext, log=None):
     hist = wb.create_sheet("Run History")
 
     counters = ctx.get("counters", {})
-    live = _scan_tree(ctx.get("output", ""))
+    live = live if live is not None else _scan_tree(ctx.get("output", ""))
     mode = str(ctx.get("run_mode", ""))
     # Repair reads the tree it reports on, so its dry run can link. A plain or
     # incremental dry run reads a separate input while the tree is unchanged,
@@ -1226,11 +1230,14 @@ def refresh_from_run(output, run_mode, run_time, counters, missing, chk,
                      orphans, report_txt, names=None, roots=None, mismatches=None,
                      used_on_bugs=None, titleblock_mismatches=None, scanned=None,
                      watermarks=None, log=None, placement_refused=False,
-                     skipped_roots=None):
+                     skipped_roots=None, live=None):
     """Called by the organizer after every run (execute AND dry-run).
 
-    Dry-runs into a fresh --output never create the folder; the workbook is
-    still produced, so it creates the output folder if missing (report-only).
+    A first dry-run into a fresh --output gets that folder created up front
+    (the run lock lives inside it); this function still creates it for a
+    library caller that took no lock (report-only).
+    `live` is a `treescan.walk_output_tree` result the caller already took;
+    None makes the workbook scan the tree itself.
     """
     outdir = Path(output)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -1254,4 +1261,4 @@ def refresh_from_run(output, run_mode, run_time, counters, missing, chk,
         "placement_refused": placement_refused,
         "skipped_roots": skipped_roots or [],
     }
-    return build_workbook(xlsx, ctx, log=log)
+    return build_workbook(xlsx, ctx, log=log, live=live)
