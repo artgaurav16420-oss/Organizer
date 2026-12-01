@@ -96,7 +96,22 @@ def test_scan_used_on_tolerates_a_missing_cache():
     from fermi_organizer.runmodes import _scan_used_on
 
     logged = []
-    used, names = _scan_used_on([("F10126106", None)], 1,
+    used, names = _scan_used_on([("F10126106", None)],
                                 "--- Scanning USED ON fields ---", logged.append)
     assert used == {} and names == {}
     assert any("Scanning USED ON" in line for line in logged)
+
+
+def test_coverage_ratchet_flag_is_pinned():
+    # Deleting --cov-fail-under, lowering 87, or dropping --cov=cve_watch used
+    # to leave the whole suite green; the only coverage gate could vanish
+    # silently.
+    text = _text("pytest.yml")
+    line = next((ln for ln in text.splitlines() if "--cov-fail-under=" in ln), "")
+    assert line, "pytest.yml lost its coverage ratchet (--cov-fail-under)"
+    assert "--cov-fail-under=87" in line, (
+        "the coverage floor moved; raise it deliberately with the measured "
+        "number, never lower it to absorb a regression")
+    for module in ("--cov=fermi_organizer", "--cov=fermi_report_xlsx",
+                   "--cov=cve_watch"):
+        assert module in line, f"the ratchet must still measure {module}"
